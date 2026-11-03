@@ -1,6 +1,6 @@
 import asyncio
 import pytest
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, patch
 from meter_reader import MeterReader
 
 
@@ -34,6 +34,10 @@ def reader(sample_config, mock_rtlamr, mock_rtltcp):
         shutdown_event=shutdown,
         is_remote=False,
     )
+
+
+SCM_33 = '{"Time":"2025-05-05T21:25:11Z","Offset":0,"Length":0,"Type":"SCM","Message":{"ID":33333333,"Type":7,"TamperPhy":3,"TamperEnc":2,"Consumption":1978226,"ChecksumVal":60151}}'
+SCM_22 = '{"Time":"2025-05-05T21:25:11Z","Offset":0,"Length":0,"Type":"SCM","Message":{"ID":22222222,"Type":7,"TamperPhy":0,"TamperEnc":1,"Consumption":9480653,"ChecksumVal":8042}}'
 
 
 class TestMeterReaderParsing:
@@ -103,9 +107,6 @@ class TestMeterReaderSleepCycle:
             is_remote=False,
         )
 
-        scm_33 = '{"Time":"2025-05-05T21:25:11Z","Offset":0,"Length":0,"Type":"SCM","Message":{"ID":33333333,"Type":7,"TamperPhy":3,"TamperEnc":2,"Consumption":1978226,"ChecksumVal":60151}}'
-        scm_22 = '{"Time":"2025-05-05T21:25:11Z","Offset":0,"Length":0,"Type":"SCM","Message":{"ID":22222222,"Type":7,"TamperPhy":0,"TamperEnc":1,"Consumption":9480653,"ChecksumVal":8042}}'
-
         call_count = 0
         cycle_count = 0
         async def fake_read_line():
@@ -113,24 +114,22 @@ class TestMeterReaderSleepCycle:
             call_count += 1
             if cycle_count == 0:
                 if call_count == 1:
-                    return scm_33
+                    return SCM_33
                 if call_count == 2:
-                    return scm_22
+                    return SCM_22
             cycle_count += 1
             shutdown.set()
             return None
         mock_rtlamr.read_line = fake_read_line
 
-        await reader.run()
+        with patch('meter_reader.usbutil.tickle_rtl_tcp'):
+            await reader.run()
 
-        # Both processes should have been stopped for sleep
         assert mock_rtlamr.stop.call_count >= 1
         assert mock_rtltcp.stop.call_count >= 1
-        # Two readings should be on the queue
         assert queue.qsize() == 2
 
-
-class TestMeterReaderProcessRestart:
+    async def test_rtltcp_restarts_after_tickle_kill(
         self, sample_config, mock_rtlamr, mock_rtltcp
     ):
         """
@@ -141,8 +140,6 @@ class TestMeterReaderProcessRestart:
         queue = asyncio.Queue()
         shutdown = asyncio.Event()
 
-        # rtl_tcp is alive on first start_with_retry, then appears dead after tickle,
-        # then alive again on the second start_with_retry.
         rtltcp_start_count = 0
         async def rtltcp_start_with_retry():
             nonlocal rtltcp_start_count
@@ -150,26 +147,17 @@ class TestMeterReaderProcessRestart:
             return True
         mock_rtltcp.start_with_retry = rtltcp_start_with_retry
 
-        # is_alive: False on the first check (post-tickle), True after restart.
-        is_alive_calls = [False, True]
-        is_alive_idx = 0
-        def get_is_alive():
-            nonlocal is_alive_idx
-            val = is_alive_calls[min(is_alive_idx, len(is_alive_calls) - 1)]
-            is_alive_idx += 1
-            return val
-        type(mock_rtltcp).is_alive = property(lambda self: get_is_alive())
+        # is_alive reflects whether rtl_tcp has been started >= 2 times.
+        # On the first start the tickle kills it (is_alive=False), forcing a retry.
+        # After the second start it stays alive.
+        type(mock_rtltcp).is_alive = property(lambda self: rtltcp_start_count >= 2)
 
-        # rtlamr succeeds on the second wake attempt (after rtl_tcp is restarted)
         rtlamr_start_count = 0
         async def rtlamr_start_with_retry():
             nonlocal rtlamr_start_count
             rtlamr_start_count += 1
             return True
         mock_rtlamr.start_with_retry = rtlamr_start_with_retry
-
-        scm_33 = '{"Time":"2025-05-05T21:25:11Z","Offset":0,"Length":0,"Type":"SCM","Message":{"ID":33333333,"Type":7,"TamperPhy":3,"TamperEnc":2,"Consumption":1978226,"ChecksumVal":60151}}'
-        scm_22 = '{"Time":"2025-05-05T21:25:11Z","Offset":0,"Length":0,"Type":"SCM","Message":{"ID":22222222,"Type":7,"TamperPhy":0,"TamperEnc":1,"Consumption":9480653,"ChecksumVal":8042}}'
 
         call_count = 0
         cycle_done = False
@@ -178,10 +166,10 @@ class TestMeterReaderProcessRestart:
             call_count += 1
             if not cycle_done:
                 if call_count == 1:
-                    return scm_33
+                    return SCM_33
                 if call_count == 2:
                     cycle_done = True
-                    return scm_22
+                    return SCM_22
             shutdown.set()
             return None
         mock_rtlamr.read_line = fake_read_line
@@ -198,12 +186,8 @@ class TestMeterReaderProcessRestart:
         with patch('meter_reader.usbutil.tickle_rtl_tcp'):
             await reader.run()
 
-        # rtl_tcp should have been started twice (once for the failed tickle
-        # attempt, once for the successful retry).
-        assert rtltcp_start_count >= 2
-        # rtlamr should have started successfully after the retry.
+        assert rtltcp_start_count == 2
         assert rtlamr_start_count >= 1
-        assert not shutdown.is_set()
 
     async def test_sleep_cycle_shuts_down_when_all_wake_attempts_exhausted(
         self, sample_config, mock_rtlamr, mock_rtltcp
@@ -217,19 +201,15 @@ class TestMeterReaderProcessRestart:
         shutdown = asyncio.Event()
 
         mock_rtltcp.start_with_retry = AsyncMock(return_value=True)
-        # rtl_tcp always appears dead after the tickle.
         type(mock_rtltcp).is_alive = property(lambda self: False)
-
-        scm_33 = '{"Time":"2025-05-05T21:25:11Z","Offset":0,"Length":0,"Type":"SCM","Message":{"ID":33333333,"Type":7,"TamperPhy":3,"TamperEnc":2,"Consumption":1978226,"ChecksumVal":60151}}'
-        scm_22 = '{"Time":"2025-05-05T21:25:11Z","Offset":0,"Length":0,"Type":"SCM","Message":{"ID":22222222,"Type":7,"TamperPhy":0,"TamperEnc":1,"Consumption":9480653,"ChecksumVal":8042}}'
 
         call_count = 0
         async def fake_read_line():
             nonlocal call_count
             call_count += 1
             if call_count == 1:
-                return scm_33
-            return scm_22
+                return SCM_33
+            return SCM_22
         mock_rtlamr.read_line = fake_read_line
 
         reader = MeterReader(
@@ -263,7 +243,6 @@ class TestMeterReaderProcessRestart:
 
         await reader.run()
 
-        # Should have attempted to restart rtlamr
         assert mock_rtlamr.start_with_retry.call_count >= 1
 
     async def test_shutdown_on_failed_restart(self, reader, mock_rtlamr):

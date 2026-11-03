@@ -7,3 +7,5 @@ __pycache__/*
 *.whl
 *.log
 .venv/
+*.DS_Store
+CLAUDE.md

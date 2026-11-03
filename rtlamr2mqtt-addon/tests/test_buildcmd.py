@@ -7,14 +7,23 @@ class TestBuildRtlamrArgs:
         assert '-format=json' in args
         assert '-server=127.0.0.1:1234' in args
 
-    def test_default_unique(self, sample_config):
-        """When no custom rtlamr params, -unique=true is added by default."""
+    def test_unique_added_in_sleep_mode(self, sample_config):
+        """In sleep mode, -unique=true is added so each meter is read once per cycle."""
+        sample_config['general']['sleep_for'] = 60
         sample_config['custom_parameters']['rtlamr'] = ''
         args = build_rtlamr_args(sample_config)
         assert '-unique=true' in args
 
+    def test_unique_omitted_in_continuous_mode(self, sample_config):
+        """In continuous mode (sleep_for=0), -unique=true must be absent so rtlamr keeps streaming."""
+        sample_config['general']['sleep_for'] = 0
+        sample_config['custom_parameters']['rtlamr'] = ''
+        args = build_rtlamr_args(sample_config)
+        assert '-unique=true' not in args
+
     def test_custom_unique_overrides_default(self, sample_config):
-        """Custom -unique=false should replace the default -unique=true."""
+        """Custom -unique=false in sleep mode should replace the default -unique=true."""
+        sample_config['general']['sleep_for'] = 60
         sample_config['custom_parameters']['rtlamr'] = '-unique=false'
         args = build_rtlamr_args(sample_config)
         assert '-unique=false' in args

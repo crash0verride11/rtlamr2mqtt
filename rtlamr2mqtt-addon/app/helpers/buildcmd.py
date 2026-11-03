@@ -45,8 +45,9 @@ def build_rtlamr_args(config):
     args = ['-format=json']
     args.append(f'-server={config["general"]["rtltcp_host"]}')
 
-    # Add -unique=true only if not overridden by custom parameters
-    if not has_prefix('-unique', custom_args):
+    # Add -unique=true only in sleep mode and if not overridden by custom parameters.
+    # In continuous mode (sleep_for=0) it silences rtlamr after the first reading.
+    if config['general']['sleep_for'] > 0 and not has_prefix('-unique', custom_args):
         args.append('-unique=true')
 
     args.extend(custom_args)

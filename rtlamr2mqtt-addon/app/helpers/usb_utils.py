@@ -3,13 +3,19 @@ Helper functions for USB handling
 """
 
 import asyncio
+import fcntl
 import os
 import re
 import socket
 import logging
+import time
 from random import randrange
 from struct import pack
 import usb.core
+
+# USBDEVFS_RESET ioctl — equivalent to the usbreset utility.
+# Operates below libusb and works when libusb_reset_device() itself fails.
+_USBDEVFS_RESET = ord('U') << 8 | 20  # _IO('U', 20) = 21780
 
 logger = logging.getLogger('rtlamr2mqtt')
 
@@ -58,18 +64,37 @@ def get_device_by_index(index):
 def reset_usb_device(device_index):
     """
     Reset the USB device at the given index.
-    Returns True if reset was successful, False otherwise.
+    Tries libusb reset first; falls back to USBDEVFS_RESET ioctl (usbreset-level)
+    when the device is too stuck for libusb to reach — e.g. after a SIGKILL left
+    the kernel USB driver state corrupted (usb_open error -4, I/O Error on reset).
+    Returns True if any reset method succeeded.
     """
     device = get_device_by_index(device_index)
     if device is None:
         logger.warning('No RTL-SDR device found at index %d', device_index)
         return False
+
     try:
         device.reset()
         logger.info('USB device at index %d reset successfully', device_index)
         return True
     except usb.core.USBError as e:
-        logger.warning('Failed to reset USB device at index %d: %s', device_index, e)
+        logger.warning(
+            'libusb reset failed for device %d: %s — trying ioctl reset', device_index, e
+        )
+
+    # Fallback: USBDEVFS_RESET ioctl via /dev/bus/usb/<bus>/<address>.
+    # This is what the usbreset utility does and works at a lower level than
+    # libusb when the kernel driver state is too corrupted for libusb to succeed.
+    try:
+        dev_path = f'/dev/bus/usb/{device.bus:03d}/{device.address:03d}'
+        with open(dev_path, 'wb') as f:
+            fcntl.ioctl(f, _USBDEVFS_RESET, 0)
+        logger.info('USB device at index %d reset via ioctl', device_index)
+        time.sleep(2.0)  # allow the device to re-enumerate
+        return True
+    except Exception as e:
+        logger.warning('ioctl reset also failed for device %d: %s', device_index, e)
         return False
 
 

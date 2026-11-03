@@ -81,6 +81,55 @@ class TestMQTTPublisherReadings:
                 break
 
 
+class _FakeClient:
+    """Async context manager standing in for aiomqtt.Client.
+    Returns an AsyncMock on enter and never suppresses exceptions on exit."""
+
+    async def __aenter__(self):
+        return AsyncMock()
+
+    async def __aexit__(self, exc_type, exc_val, exc_tb):
+        return False
+
+
+class TestMQTTPublisherReconnect:
+    async def test_run_survives_mqtt_exception_group(self, sample_config):
+        """Publisher.run() must reconnect when _run_connected raises an
+        ExceptionGroup wrapping MqttError.
+
+        Reproduces the production crash where Mosquitto restarted mid-session:
+            ERROR: Task error: unhandled errors in a TaskGroup (1 sub-exception)
+        """
+        import aiomqtt
+
+        queue = asyncio.Queue()
+        shutdown = asyncio.Event()
+        pub = MQTTPublisher(config=sample_config, reading_queue=queue, shutdown_event=shutdown)
+
+        call_count = 0
+
+        async def fake_run_connected(client):
+            nonlocal call_count
+            call_count += 1
+            if call_count == 1:
+                raise ExceptionGroup(
+                    'unhandled errors in a TaskGroup',
+                    [aiomqtt.MqttError('Connection lost')],
+                )
+            shutdown.set()
+
+        pub._run_connected = fake_run_connected
+
+        with patch('mqtt_publisher.aiomqtt.Client', return_value=_FakeClient()):
+            with patch('mqtt_publisher.aiomqtt.Will'):
+                try:
+                    await asyncio.wait_for(pub.run(), timeout=10.0)
+                except (ExceptionGroup, Exception) as e:
+                    pytest.fail(f'run() crashed with {type(e).__name__}: {e}')
+
+        assert call_count == 2, f'Expected 2 connection attempts, got {call_count}'
+
+
 class TestMQTTPublisherStatus:
     async def test_publish_online(self, publisher):
         mock_client = AsyncMock()

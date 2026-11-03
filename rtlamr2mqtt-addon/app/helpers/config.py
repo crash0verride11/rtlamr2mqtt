@@ -85,6 +85,7 @@ def load_config(config_path=None):
     general['verbosity'] = str(general.get('verbosity', 'info'))
     general['device_id'] = int(general.get('device_id', 0))
     general['rtltcp_host'] = str(general.get('rtltcp_host', '127.0.0.1:1234'))
+    general['disable_usb_reset'] = bool(general.get('disable_usb_reset', False))
 
     # MQTT section
     mqtt['host'] = mqtt.get('host', None)

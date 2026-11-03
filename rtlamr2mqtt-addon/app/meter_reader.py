@@ -64,14 +64,7 @@ class MeterReader:
                     await self.rtlamr.stop()
                     if not self.is_remote:
                         await self.rtltcp.stop()
-                        if not await self.rtltcp.start_with_retry():
-                            logger.error('Failed to restart rtl_tcp after stuck rtlamr, shutting down')
-                            self.shutdown_event.set()
-                            return
-                        await usbutil.tickle_rtl_tcp(self.rtltcp_host)
-                        await asyncio.sleep(1.0)
-                    if not await self.rtlamr.start_with_retry():
-                        logger.error('Failed to restart rtlamr after stuck timeout, shutting down')
+                    if not await self._restart_rtlamr():
                         self.shutdown_event.set()
                         return
                     continue
@@ -82,18 +75,7 @@ class MeterReader:
                         break
                     if not self.rtlamr.is_alive:
                         logger.warning('rtlamr process died, attempting restart')
-                        # rtl_tcp exits when its client (rtlamr) disconnects.
-                        # Restart rtl_tcp first if it also went down.
-                        if not self.is_remote and not self.rtltcp.is_alive:
-                            logger.warning('rtl_tcp also died, restarting both')
-                            if not await self.rtltcp.start_with_retry():
-                                logger.error('Failed to restart rtl_tcp, shutting down')
-                                self.shutdown_event.set()
-                                return
-                            await usbutil.tickle_rtl_tcp(self.rtltcp_host)
-                            await asyncio.sleep(1.0)
-                        if not await self.rtlamr.start_with_retry():
-                            logger.error('Failed to restart rtlamr, shutting down')
+                        if not await self._restart_rtlamr():
                             self.shutdown_event.set()
                             return
                     else:
@@ -137,6 +119,51 @@ class MeterReader:
             # If sleep_for == 0 and we got here, the inner loop broke due to shutdown
             if self.sleep_for == 0:
                 break
+
+    async def _restart_rtlamr(self) -> bool:
+        """
+        Restart rtlamr, restarting rtl_tcp first if needed.
+
+        If rtlamr fails all retries while rtl_tcp still appears alive, the USB
+        device is likely in a bad state after a prior SIGKILL. In that case,
+        force a USB reset and restart rtl_tcp before one final rtlamr attempt.
+        Returns True on success, False if unrecoverable (caller should shut down).
+        """
+        if not self.is_remote and not self.rtltcp.is_alive:
+            logger.warning('rtl_tcp also died, restarting both')
+            if not await self.rtltcp.start_with_retry():
+                logger.error('Failed to restart rtl_tcp, shutting down')
+                return False
+            await usbutil.tickle_rtl_tcp(self.rtltcp_host)
+            await asyncio.sleep(1.0)
+
+        if await self.rtlamr.start_with_retry():
+            return True
+
+        # rtlamr failed while rtl_tcp appeared alive — the USB device is likely
+        # in a bad state from a prior SIGKILL. Force a USB reset and full restart.
+        if self.is_remote:
+            logger.error('Failed to restart rtlamr, shutting down')
+            return False
+
+        logger.warning(
+            'rtlamr failed to restart with rtl_tcp alive — '
+            'forcing rtl_tcp restart'
+            + ('' if self.config['general']['disable_usb_reset'] else ' and USB reset')
+        )
+        device_index = self.config['general']['device_id']
+        if not self.config['general']['disable_usb_reset']:
+            usbutil.reset_usb_device(device_index)
+        await self.rtltcp.stop()
+        if not await self.rtltcp.start_with_retry():
+            logger.error('Failed to restart rtl_tcp after USB reset — SDR may be unrecoverable, shutting down')
+            return False
+        await usbutil.tickle_rtl_tcp(self.rtltcp_host)
+        await asyncio.sleep(1.0)
+        if not await self.rtlamr.start_with_retry():
+            logger.error('Failed to restart rtlamr after USB reset, shutting down')
+            return False
+        return True
 
     async def _sleep_cycle(self):
         """
