@@ -81,6 +81,74 @@ class TestMQTTPublisherReadings:
                 break
 
 
+def _reading(consumption, meter_id='33333333'):
+    return {'meter_id': meter_id, 'consumption': consumption, 'message': {'Type': 7}}
+
+
+def _state_publishes(client):
+    return [
+        c for c in client.publish.call_args_list
+        if c.kwargs.get('topic', '').endswith('/state')
+    ]
+
+
+class TestMQTTPublisherChangeOnly:
+    async def test_unchanged_reading_not_republished(self, publisher):
+        client = AsyncMock()
+        await publisher.publish_reading(client, _reading(1978226))
+        await publisher.publish_reading(client, _reading(1978226))
+        assert len(_state_publishes(client)) == 1
+
+    async def test_changed_reading_published(self, publisher):
+        client = AsyncMock()
+        await publisher.publish_reading(client, _reading(1978226))
+        await publisher.publish_reading(client, _reading(1978227))
+        assert len(_state_publishes(client)) == 2
+
+    async def test_force_update_publishes_every_reading(self, publisher):
+        publisher.meters['33333333']['force_update'] = True
+        client = AsyncMock()
+        await publisher.publish_reading(client, _reading(1978226))
+        await publisher.publish_reading(client, _reading(1978226))
+        assert len(_state_publishes(client)) == 2
+
+    async def test_expire_after_heartbeat(self, publisher):
+        publisher.meters['33333333']['expire_after'] = 600
+        client = AsyncMock()
+        with patch('mqtt_publisher.time.monotonic', return_value=1000.0):
+            await publisher.publish_reading(client, _reading(1978226))
+        # Before half of expire_after: suppressed
+        with patch('mqtt_publisher.time.monotonic', return_value=1299.0):
+            await publisher.publish_reading(client, _reading(1978226))
+        assert len(_state_publishes(client)) == 1
+        # At half of expire_after: published to keep the sensor available
+        with patch('mqtt_publisher.time.monotonic', return_value=1300.0):
+            await publisher.publish_reading(client, _reading(1978226))
+        assert len(_state_publishes(client)) == 2
+
+    async def test_meters_tracked_independently(self, publisher):
+        client = AsyncMock()
+        await publisher.publish_reading(client, _reading(100, meter_id='33333333'))
+        await publisher.publish_reading(client, _reading(100, meter_id='22222222'))
+        assert len(_state_publishes(client)) == 2
+
+    async def test_republish_last_states(self, publisher):
+        import json
+        client = AsyncMock()
+        await publisher.publish_reading(client, _reading(1978226))
+        client.reset_mock()
+        await publisher.republish_last_states(client)
+        states = _state_publishes(client)
+        assert len(states) == 1
+        assert states[0].kwargs['topic'] == 'rtlamr/33333333/state'
+        assert json.loads(states[0].kwargs['payload'])['reading'] == '001978.226'
+
+    async def test_republish_with_no_readings_publishes_nothing(self, publisher):
+        client = AsyncMock()
+        await publisher.republish_last_states(client)
+        client.publish.assert_not_called()
+
+
 class _FakeClient:
     """Async context manager standing in for aiomqtt.Client.
     Returns an AsyncMock on enter and never suppresses exceptions on exit."""

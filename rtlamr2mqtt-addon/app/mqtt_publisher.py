@@ -6,6 +6,7 @@ Handles connection, discovery, reading publication, and HA status monitoring.
 import asyncio
 import ssl
 import logging
+import time
 from json import dumps
 from datetime import datetime
 from uuid import uuid4
@@ -16,6 +17,10 @@ import helpers.ha_messages as ha_msgs
 import helpers.read_output as ro
 
 logger = logging.getLogger('rtlamr2mqtt')
+
+# Seconds to wait after re-publishing discovery (HA restart) before replaying
+# cached state, so HA has subscribed to the entities' state topics.
+HA_RESUBSCRIBE_DELAY = 2
 
 
 class MQTTPublisher:
@@ -40,6 +45,11 @@ class MQTTPublisher:
         self.meters = config['meters']
         self.reading_queue = reading_queue
         self.shutdown_event = shutdown_event
+
+        # Last published state/attributes per meter, used to suppress unchanged
+        # readings and to replay state when HA restarts or we reconnect.
+        # meter_id -> {'reading', 'published_at' (monotonic), 'state', 'attributes'}
+        self._last_published: dict[str, dict] = {}
 
         # Build TLS context if enabled
         self.tls_context = None
@@ -118,6 +128,7 @@ class MQTTPublisher:
         """
         await self.publish_discovery(client)
         await self.publish_status(client, 'online')
+        await self.republish_last_states(client)
         await client.subscribe(self.ha_status_topic, qos=1)
 
         # Run HA status listener and reading consumer concurrently
@@ -147,6 +158,12 @@ class MQTTPublisher:
                 if payload == 'online':
                     await self.publish_discovery(client)
                     await self.publish_status(client, 'online')
+                    # State isn't retained, so a restarted HA has no value until
+                    # the next publish — which may be hours away now that unchanged
+                    # readings are suppressed. Give HA a moment to subscribe to the
+                    # rediscovered entities, then replay the last known state.
+                    await asyncio.sleep(HA_RESUBSCRIBE_DELAY)
+                    await self.republish_last_states(client)
 
     async def _consume_readings(self, client: aiomqtt.Client):
         """
@@ -177,9 +194,28 @@ class MQTTPublisher:
             )
             logger.debug('Published discovery for meter %s', meter_id)
 
+    def _should_publish(self, meter_id: str, formatted) -> bool:
+        """
+        Decide whether a reading needs publishing. Unchanged readings are
+        suppressed unless the meter has force_update set, or expire_after is
+        set and half of it has elapsed since the last publish (so HA doesn't
+        mark the sensor unavailable while consumption is flat).
+        """
+        last = self._last_published.get(meter_id)
+        if last is None or last['reading'] != formatted:
+            return True
+        meter_config = self.meters.get(meter_id, {})
+        if meter_config.get('force_update'):
+            return True
+        expire_after = float(meter_config.get('expire_after') or 0)
+        if expire_after > 0:
+            return time.monotonic() - last['published_at'] >= expire_after / 2
+        return False
+
     async def publish_reading(self, client, reading: dict):
         """
-        Publish a meter reading: status, state, and attributes.
+        Publish a meter reading (status, state, attributes) if it changed
+        since the last publish for this meter.
         """
         meter_id = reading['meter_id']
         meter_config = self.meters.get(meter_id, {})
@@ -192,30 +228,50 @@ class MQTTPublisher:
         else:
             formatted = consumption
 
-        # Publish online status
-        await self.publish_status(client, 'online')
+        if not self._should_publish(meter_id, formatted):
+            logger.debug('Meter %s reading unchanged (%s), not publishing', meter_id, formatted)
+            return
 
-        # Publish state
         timestamp = datetime.now().astimezone().replace(microsecond=0).isoformat()
-        payload = {'reading': formatted, 'lastseen': timestamp}
+        state = {'reading': formatted, 'lastseen': timestamp}
+        attributes = dict(reading['message'])
+        attributes['protocol'] = meter_config.get('protocol', 'unknown')
+
+        await self._publish_meter(client, meter_id, state, attributes)
+        self._last_published[meter_id] = {
+            'reading': formatted,
+            'published_at': time.monotonic(),
+            'state': state,
+            'attributes': attributes,
+        }
+
+        logger.info('Published reading for meter %s: %s', meter_id, formatted)
+
+    async def republish_last_states(self, client):
+        """
+        Re-publish the last known state/attributes for every meter seen so far.
+        """
+        for meter_id, last in self._last_published.items():
+            await self._publish_meter(client, meter_id, last['state'], last['attributes'])
+            logger.debug('Re-published last state for meter %s', meter_id)
+
+    async def _publish_meter(self, client, meter_id: str, state: dict, attributes: dict):
+        """
+        Publish online status, then a meter's state and attributes.
+        """
+        await self.publish_status(client, 'online')
         await client.publish(
             topic=f'{self.base_topic}/{meter_id}/state',
-            payload=dumps(payload),
+            payload=dumps(state),
             qos=1,
             retain=False,
         )
-
-        # Publish attributes
-        attributes = dict(reading['message'])
-        attributes['protocol'] = meter_config.get('protocol', 'unknown')
         await client.publish(
             topic=f'{self.base_topic}/{meter_id}/attributes',
             payload=dumps(attributes),
             qos=1,
             retain=False,
         )
-
-        logger.info('Published reading for meter %s: %s', meter_id, formatted)
 
     async def publish_status(self, client, status: str):
         """

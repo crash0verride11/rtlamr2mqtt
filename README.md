@@ -204,6 +204,8 @@ For each configured meter, the following topics are published:
 | `rtlamr/{meter_id}/attributes` | JSON with protocol-specific fields |
 | `homeassistant/device/{meter_id}/config` | HA auto-discovery payload |
 
+State and attributes are published only when a meter's formatted reading changes, so `lastseen` is the time of the last change. Unchanged readings are still published if the meter sets `force_update: true`, or if `expire_after` is set and half of it has passed since the last publish (this keeps the sensor available). The last known state is published again when Home Assistant restarts or the MQTT connection reconnects.
+
 ### Multiple RTL-SDR Devices
 
 If you have more than one RTL-SDR dongle, set `device_id` to the index of the one you want to use. The index corresponds to the order devices are detected by librtlsdr (starting from 0).
