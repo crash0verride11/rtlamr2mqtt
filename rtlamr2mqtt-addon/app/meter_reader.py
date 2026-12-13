@@ -5,6 +5,8 @@ Handles sleep/wake cycle and process restart on failure.
 
 import asyncio
 import logging
+import time
+from typing import Awaitable, Callable
 
 import helpers.read_output as ro
 import helpers.usb_utils as usbutil
@@ -14,6 +16,17 @@ logger = logging.getLogger('rtlamr2mqtt')
 # If rtlamr produces no output for this many seconds while the process is still
 # alive, declare it stuck and restart both rtlamr and rtl_tcp.
 _STUCK_TIMEOUT = 600  # 10 minutes
+
+# rtl_tcp prints this when the dongle delivers no samples for 5 seconds; it then
+# drops the client (rtlamr exits on EOF) and goes back to listening. Restarting
+# rtlamr alone never helps — rtl_tcp has to reopen the device.
+_RTLTCP_STALL_MARKER = 'worker cond timeout'
+
+# An rtlamr that dies within this many seconds of starting, without producing a
+# reading, counts as a quick death. Repeated quick deaths mean rtl_tcp is
+# accepting connections but not streaming samples.
+_QUICK_DEATH_WINDOW = 30.0
+_QUICK_DEATH_LIMIT = 2
 
 
 class MeterReader:
@@ -30,7 +43,13 @@ class MeterReader:
         reading_queue: asyncio.Queue,
         shutdown_event: asyncio.Event,
         is_remote: bool,
+        wait_for_device: Callable[[], Awaitable[bool]] | None = None,
     ):
+        """
+        wait_for_device: optional coroutine function called before (re)starting
+        a local rtl_tcp; it should return True once the SDR is present on the
+        USB bus, False if it never appears (the reader then shuts down).
+        """
         self.config = config
         self.rtlamr = rtlamr
         self.rtltcp = rtltcp
@@ -40,6 +59,34 @@ class MeterReader:
         self.meter_ids = list(config['meters'].keys())
         self.sleep_for = config['general']['sleep_for']
         self.rtltcp_host = config['general']['rtltcp_host']
+        self.wait_for_device = wait_for_device
+
+        # Stall / crash-loop tracking
+        self._rtltcp_stalled = False
+        self._quick_deaths = 0
+        self._rtlamr_started_at = time.monotonic()
+        self._reading_since_start = False
+        if not is_remote:
+            rtltcp.on_output = self._on_rtltcp_output
+
+    def _on_rtltcp_output(self, line: str):
+        """Watch drained rtl_tcp output for the sample-stream stall marker."""
+        if _RTLTCP_STALL_MARKER in line and not self._rtltcp_stalled:
+            logger.warning('rtl_tcp reports the SDR stopped streaming samples (%r)', line)
+            self._rtltcp_stalled = True
+
+    def _mark_rtlamr_started(self):
+        self._rtlamr_started_at = time.monotonic()
+        self._reading_since_start = False
+
+    def _record_rtlamr_death(self):
+        """Update the consecutive quick-death counter after rtlamr exits."""
+        uptime = time.monotonic() - self._rtlamr_started_at
+        if uptime < _QUICK_DEATH_WINDOW and not self._reading_since_start:
+            self._quick_deaths += 1
+        else:
+            self._quick_deaths = 0
+        return uptime
 
     async def run(self):
         """
@@ -74,8 +121,7 @@ class MeterReader:
                     if self.shutdown_event.is_set():
                         break
                     if not self.rtlamr.is_alive:
-                        logger.warning('rtlamr process died, attempting restart')
-                        if not await self._restart_rtlamr():
+                        if not await self._handle_rtlamr_death():
                             self.shutdown_event.set()
                             return
                     else:
@@ -104,6 +150,9 @@ class MeterReader:
                     self.reading_queue.put_nowait(reading)
                     logger.warning('Reading queue full, dropped oldest reading')
 
+                self._reading_since_start = True
+                self._quick_deaths = 0
+                self._rtltcp_stalled = False
                 meters_seen.add(reading['meter_id'])
                 logger.debug('Meter %s reading: %s', reading['meter_id'], reading['consumption'])
 
@@ -120,49 +169,89 @@ class MeterReader:
             if self.sleep_for == 0:
                 break
 
+    async def _handle_rtlamr_death(self) -> bool:
+        """
+        rtlamr exited unexpectedly. Decide whether rtlamr alone needs a restart
+        or whether rtl_tcp has stopped streaming and must be restarted too.
+        Returns True on successful recovery, False if unrecoverable.
+        """
+        uptime = self._record_rtlamr_death()
+        if not self.is_remote and self.rtltcp.is_alive and (
+            self._rtltcp_stalled or self._quick_deaths >= _QUICK_DEATH_LIMIT
+        ):
+            reason = (
+                'rtl_tcp reported a sample stall' if self._rtltcp_stalled
+                else f'{self._quick_deaths} consecutive quick exits'
+            )
+            logger.warning(
+                'rtlamr died after %.1fs (%s) — restarting rtl_tcp', uptime, reason,
+            )
+            return await self._restart_rtltcp_and_rtlamr(reset_usb=True)
+
+        logger.warning('rtlamr process died after %.1fs, attempting restart', uptime)
+        return await self._restart_rtlamr()
+
     async def _restart_rtlamr(self) -> bool:
         """
         Restart rtlamr, restarting rtl_tcp first if needed.
 
-        If rtlamr fails all retries while rtl_tcp still appears alive, the USB
-        device is likely in a bad state after a prior SIGKILL. In that case,
-        force a USB reset and restart rtl_tcp before one final rtlamr attempt.
+        With a local rtl_tcp that is still alive, rtlamr gets a single attempt:
+        rtlamr only fails to start when rtl_tcp does not answer, so retrying
+        rtlamr just wastes minutes. Escalate straight to an rtl_tcp restart
+        (with USB reset unless disabled) instead.
         Returns True on success, False if unrecoverable (caller should shut down).
         """
-        if not self.is_remote and not self.rtltcp.is_alive:
-            logger.warning('rtl_tcp also died, restarting both')
-            if not await self.rtltcp.start_with_retry():
-                logger.error('Failed to restart rtl_tcp, shutting down')
-                return False
-            await usbutil.tickle_rtl_tcp(self.rtltcp_host)
-            await asyncio.sleep(1.0)
-
-        if await self.rtlamr.start_with_retry():
-            return True
-
-        # rtlamr failed while rtl_tcp appeared alive — the USB device is likely
-        # in a bad state from a prior SIGKILL. Force a USB reset and full restart.
         if self.is_remote:
+            if await self.rtlamr.start_with_retry():
+                self._mark_rtlamr_started()
+                return True
             logger.error('Failed to restart rtlamr, shutting down')
             return False
 
-        logger.warning(
-            'rtlamr failed to restart with rtl_tcp alive — '
-            'forcing rtl_tcp restart'
-            + ('' if self.config['general']['disable_usb_reset'] else ' and USB reset')
-        )
-        device_index = self.config['general']['device_id']
-        if not self.config['general']['disable_usb_reset']:
-            usbutil.reset_usb_device(device_index)
+        if not self.rtltcp.is_alive:
+            logger.warning('rtl_tcp also died, restarting both')
+            return await self._restart_rtltcp_and_rtlamr(reset_usb=False)
+
+        if await self.rtlamr.start():
+            self._mark_rtlamr_started()
+            return True
+
+        logger.warning('rtlamr failed to start with rtl_tcp alive — rtl_tcp appears wedged')
+        return await self._restart_rtltcp_and_rtlamr(reset_usb=True)
+
+    async def _restart_rtltcp_and_rtlamr(self, reset_usb: bool) -> bool:
+        """
+        Stop both processes, optionally reset the USB device, wait for the SDR
+        to be present on the bus, then start rtl_tcp and rtlamr.
+        Returns True on success, False if unrecoverable.
+        """
+        do_reset = reset_usb and not self.config['general']['disable_usb_reset']
+        logger.warning('Restarting rtl_tcp' + (' with USB reset' if do_reset else ''))
+
+        await self.rtlamr.stop()
+        if do_reset:
+            usbutil.reset_usb_device(self.config['general']['device_id'])
         await self.rtltcp.stop()
+        self._rtltcp_stalled = False
+        self._quick_deaths = 0
+
+        if self.wait_for_device is not None and not await self.wait_for_device():
+            logger.error('RTL-SDR device is not present on the USB bus, shutting down')
+            return False
+
         if not await self.rtltcp.start_with_retry():
-            logger.error('Failed to restart rtl_tcp after USB reset — SDR may be unrecoverable, shutting down')
+            logger.error(
+                'Failed to restart rtl_tcp%s — SDR may be unrecoverable, shutting down',
+                ' after USB reset' if do_reset else '',
+            )
             return False
         await usbutil.tickle_rtl_tcp(self.rtltcp_host)
         await asyncio.sleep(1.0)
+
         if not await self.rtlamr.start_with_retry():
-            logger.error('Failed to restart rtlamr after USB reset, shutting down')
+            logger.error('Failed to start rtlamr after restarting rtl_tcp, shutting down')
             return False
+        self._mark_rtlamr_started()
         return True
 
     async def _sleep_cycle(self):
@@ -203,6 +292,11 @@ class MeterReader:
 
             # Restart rtl_tcp first (if local)
             if not self.is_remote:
+                self._rtltcp_stalled = False
+                if self.wait_for_device is not None and not await self.wait_for_device():
+                    logger.error('RTL-SDR device is not present on the USB bus, shutting down')
+                    self.shutdown_event.set()
+                    return
                 if not await self.rtltcp.start_with_retry():
                     logger.error('Failed to restart rtl_tcp after sleep, shutting down')
                     self.shutdown_event.set()
@@ -231,6 +325,7 @@ class MeterReader:
             logger.debug('Starting rtlamr (attempt %d/%d)', attempt, _MAX_WAKE_ATTEMPTS)
             if await self.rtlamr.start_with_retry():
                 logger.info('Processes restarted successfully on wake attempt %d', attempt)
+                self._mark_rtlamr_started()
                 return  # success — back to the main reading loop
 
             # rtlamr failed even though rtl_tcp looked alive.  Log rtl_tcp state

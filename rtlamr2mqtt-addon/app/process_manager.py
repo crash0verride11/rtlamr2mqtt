@@ -22,7 +22,8 @@ class ManagedProcess:
     - Timeout on ready wait
     - Retry with configurable backoff
     - Clean shutdown (SIGTERM -> SIGKILL)
-    - Async line reading
+    - Async line reading, or (drain_output=True) continuous background draining
+      of stdout after startup so the child can never block on a full pipe
     """
 
     def __init__(
@@ -34,6 +35,8 @@ class ManagedProcess:
         max_retries: int = 5,
         backoff: list[float] | None = None,
         on_retry: Callable | None = None,
+        drain_output: bool = False,
+        on_output: Callable[[str], None] | None = None,
     ):
         self.name = name
         self.command = command
@@ -42,7 +45,16 @@ class ManagedProcess:
         self.max_retries = max_retries
         self.backoff = backoff if backoff is not None else [2, 5, 10, 20, 30]
         self.on_retry = on_retry
+        # When drain_output is set, a background task keeps reading stdout after
+        # the ready pattern is seen, logging each line and passing it to
+        # on_output. Use this for processes whose output is never consumed via
+        # read_line() (e.g. rtl_tcp): an unread 64 KiB pipe eventually fills and
+        # the child blocks forever on its next write. Do not call read_line()
+        # on a drained process.
+        self.drain_output = drain_output
+        self.on_output = on_output
         self._process: asyncio.subprocess.Process | None = None
+        self._drain_task: asyncio.Task | None = None
 
     @property
     def is_alive(self) -> bool:
@@ -55,6 +67,7 @@ class ManagedProcess:
         """
         if self.is_alive:
             await self.stop()
+        await self._cancel_drain()
 
         # Prepend stdbuf for line-buffered output if available
         full_command = list(self.command)
@@ -84,6 +97,10 @@ class ManagedProcess:
             )
             if ready:
                 logger.info('%s is ready', self.name)
+                if self.drain_output:
+                    self._drain_task = asyncio.create_task(
+                        self._drain(self._process), name=f'{self.name}-drain',
+                    )
             return ready
         except asyncio.TimeoutError:
             logger.error(
@@ -124,16 +141,59 @@ class ManagedProcess:
             if self.ready_pattern in line:
                 return True
 
+    async def _drain(self, process: asyncio.subprocess.Process):
+        """
+        Continuously read a running process's stdout until EOF, logging each
+        line at debug level and forwarding it to on_output.
+        """
+        stdout = process.stdout
+        if stdout is None:
+            return
+        while True:
+            try:
+                line_bytes = await stdout.readline()
+            except ValueError:
+                # Line longer than the StreamReader limit; the buffer has been
+                # discarded, so keep draining.
+                continue
+            except Exception as e:  # pragma: no cover - defensive
+                logger.warning('Stopped draining %s output: %s', self.name, e)
+                return
+            if not line_bytes:
+                return  # EOF — process exited
+            line = line_bytes.decode('utf-8', errors='replace').strip()
+            if not line:
+                continue
+            logger.debug('%s: %s', self.name, line)
+            if self.on_output:
+                try:
+                    self.on_output(line)
+                except Exception as e:
+                    logger.warning('on_output callback for %s failed: %s', self.name, e)
+
+    async def _cancel_drain(self):
+        task, self._drain_task = self._drain_task, None
+        if task is None or task.done():
+            return
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
     async def stop(self):
         """
-        Stop the process. Sends SIGTERM, waits 2 seconds, then SIGKILL.
+        Stop the process. Sends SIGTERM, waits 5 seconds, then SIGKILL (and
+        waits up to 5 more seconds).
         """
         if self._process is None:
+            await self._cancel_drain()
             return
 
         if self._process.returncode is not None:
             # Already exited
             self._process = None
+            await self._cancel_drain()
             return
 
         logger.info('Stopping %s (pid %d)', self.name, self._process.pid)
@@ -161,6 +221,9 @@ class ManagedProcess:
         except (ProcessLookupError, BrokenPipeError):
             pass  # Already dead
 
+        # Cancel the drain only after the process is gone so its shutdown
+        # output is still read (and logged) while it exits.
+        await self._cancel_drain()
         logger.info('%s stopped', self.name)
         self._process = None
 

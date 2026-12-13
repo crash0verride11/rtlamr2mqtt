@@ -196,3 +196,72 @@ class TestManagedProcessRestart:
         assert result is True
         assert proc.is_alive is True
         await proc.stop()
+
+
+class TestManagedProcessDrain:
+    async def test_drain_keeps_pipe_from_blocking_child(self, tmp_path):
+        """
+        A drained process can write far more than a pipe buffer (64 KiB) after
+        becoming ready without blocking, and every line reaches on_output.
+        """
+        done_file = tmp_path / 'done'
+        script = tmp_path / 'chatty.sh'
+        script.write_text(
+            '#!/bin/bash\n'
+            'echo READY\n'
+            'for i in $(seq 1 5000); do echo "line $i padding padding padding padding"; done\n'
+            f'touch {done_file}\n'
+            'echo FINISHED\n'
+            'while true; do sleep 1; done\n'
+        )
+        script.chmod(0o755)
+        seen = []
+        proc = ManagedProcess(
+            name='chatty',
+            command=[str(script)],
+            ready_pattern='READY',
+            ready_timeout=5.0,
+            drain_output=True,
+            on_output=seen.append,
+        )
+        assert await proc.start() is True
+        for _ in range(100):
+            if 'FINISHED' in seen:
+                break
+            await asyncio.sleep(0.05)
+        assert done_file.exists()
+        assert 'FINISHED' in seen
+        assert len(seen) == 5001
+        await proc.stop()
+        assert proc._drain_task is None
+
+    async def test_on_output_exception_does_not_stop_drain(self, tmp_path):
+        script = tmp_path / 'two.sh'
+        script.write_text('#!/bin/bash\necho READY\necho one\necho two\nsleep 5\n')
+        script.chmod(0o755)
+        seen = []
+        def on_output(line):
+            seen.append(line)
+            raise RuntimeError('boom')
+        proc = ManagedProcess(
+            name='two', command=[str(script)], ready_pattern='READY',
+            ready_timeout=5.0, drain_output=True, on_output=on_output,
+        )
+        assert await proc.start() is True
+        for _ in range(100):
+            if len(seen) == 2:
+                break
+            await asyncio.sleep(0.05)
+        assert seen == ['one', 'two']
+        await proc.stop()
+
+    async def test_no_drain_by_default(self, mock_script_dir):
+        proc = ManagedProcess(
+            name='rtl_tcp',
+            command=[os.path.join(mock_script_dir, 'rtl_tcp')],
+            ready_pattern='listening...',
+            ready_timeout=10.0,
+        )
+        assert await proc.start() is True
+        assert proc._drain_task is None
+        await proc.stop()

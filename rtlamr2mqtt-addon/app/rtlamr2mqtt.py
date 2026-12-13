@@ -36,6 +36,10 @@ VERBOSITY_MAP = {
 
 logger = logging.getLogger('rtlamr2mqtt')
 
+# How long to wait for the SDR to (re)appear on the USB bus. After a wedge the
+# dongle can take a couple of minutes to re-enumerate.
+DEVICE_WAIT_TIMEOUT = 300.0
+
 
 def setup_logging(verbosity: str):
     """Configure logging with the given verbosity level."""
@@ -82,16 +86,27 @@ async def main():
     rtltcp_host = config['general']['rtltcp_host']
     is_remote = rtltcp_host.split(':')[0] not in ['127.0.0.1', 'localhost']
 
-    # USB setup (sync, before async work)
-    if not is_remote and 'RTLAMR2MQTT_USE_MOCK' not in os.environ:
-        device_index = config['general']['device_id']
-        devices = usbutil.find_rtl_sdr_devices()
-        if device_index >= len(devices):
+    # USB setup: wait for the SDR rather than exiting immediately, so a dongle
+    # that is still re-enumerating doesn't put the add-on into a crash loop.
+    use_usb = not is_remote and 'RTLAMR2MQTT_USE_MOCK' not in os.environ
+    device_index = config['general']['device_id']
+
+    async def wait_for_device() -> bool:
+        return await usbutil.wait_for_device(
+            device_index, timeout=DEVICE_WAIT_TIMEOUT, stop_event=shutdown_event,
+        )
+
+    if use_usb:
+        if not await wait_for_device():
+            if shutdown_event.is_set():
+                sys.exit(0)
+            devices = usbutil.find_rtl_sdr_devices()
             if len(devices) == 0:
                 logger.critical('No RTL-SDR devices found')
             else:
                 logger.critical('Device index %d out of range (found %d devices)', device_index, len(devices))
             sys.exit(1)
+        devices = usbutil.find_rtl_sdr_devices()
         logger.info('Found %d RTL-SDR device(s), using index %d', len(devices), device_index)
 
     # Build commands
@@ -111,8 +126,7 @@ async def main():
 
     # USB reset callback for rtl_tcp retries (only when not using mock or remote)
     def reset_usb():
-        if not is_remote and 'RTLAMR2MQTT_USE_MOCK' not in os.environ and not config['general']['disable_usb_reset']:
-            device_index = config['general']['device_id']
+        if use_usb and not config['general']['disable_usb_reset']:
             logger.info('Resetting USB device at index %d before retry', device_index)
             usbutil.reset_usb_device(device_index)
 
@@ -123,13 +137,18 @@ async def main():
         ready_pattern='listening...',
         ready_timeout=30.0,
         on_retry=reset_usb if not is_remote else None,
+        # rtl_tcp's stdout is never read via read_line(); without draining,
+        # the pipe fills (~80 reconnects' worth of output) and rtl_tcp blocks.
+        drain_output=True,
     )
 
     rtlamr_proc = ManagedProcess(
         name='rtlamr',
         command=rtlamr_cmd,
         ready_pattern='GainCount:',
-        ready_timeout=30.0,
+        # rtlamr normally prints GainCount within milliseconds of connecting;
+        # anything slower means rtl_tcp isn't answering.
+        ready_timeout=10.0,
     )
 
     # Start rtl_tcp if local
@@ -156,6 +175,7 @@ async def main():
         reading_queue=reading_queue,
         shutdown_event=shutdown_event,
         is_remote=is_remote,
+        wait_for_device=wait_for_device if use_usb else None,
     )
 
     publisher = MQTTPublisher(

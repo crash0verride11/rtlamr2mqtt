@@ -92,3 +92,41 @@ class TestTickleRtlTcp:
 
         with patch('helpers.usb_utils.asyncio.open_connection', side_effect=fail_open):
             await tickle_rtl_tcp('127.0.0.1:1234')  # should not raise
+
+
+class TestWaitForDevice:
+    async def test_returns_immediately_when_present(self):
+        from helpers.usb_utils import wait_for_device
+        with patch('helpers.usb_utils.find_rtl_sdr_devices', return_value=[MagicMock()]) as find:
+            assert await wait_for_device(0, timeout=1.0, interval=0.01) is True
+        assert find.call_count == 1
+
+    async def test_waits_until_device_appears(self):
+        from helpers.usb_utils import wait_for_device
+        results = [[], [], [MagicMock()]]
+        with patch('helpers.usb_utils.find_rtl_sdr_devices', side_effect=results):
+            assert await wait_for_device(0, timeout=5.0, interval=0.01) is True
+
+    async def test_times_out(self):
+        from helpers.usb_utils import wait_for_device
+        with patch('helpers.usb_utils.find_rtl_sdr_devices', return_value=[]):
+            assert await wait_for_device(0, timeout=0.05, interval=0.01) is False
+
+    async def test_index_out_of_range_keeps_waiting(self):
+        from helpers.usb_utils import wait_for_device
+        with patch('helpers.usb_utils.find_rtl_sdr_devices', return_value=[MagicMock()]):
+            assert await wait_for_device(1, timeout=0.05, interval=0.01) is False
+
+    async def test_scan_errors_treated_as_absent(self):
+        from helpers.usb_utils import wait_for_device
+        results = [Exception('usb backend gone'), [MagicMock()]]
+        with patch('helpers.usb_utils.find_rtl_sdr_devices', side_effect=results):
+            assert await wait_for_device(0, timeout=5.0, interval=0.01) is True
+
+    async def test_stop_event_aborts_wait(self):
+        import asyncio
+        from helpers.usb_utils import wait_for_device
+        stop = asyncio.Event()
+        stop.set()
+        with patch('helpers.usb_utils.find_rtl_sdr_devices', return_value=[]):
+            assert await wait_for_device(0, timeout=60.0, interval=10.0, stop_event=stop) is False

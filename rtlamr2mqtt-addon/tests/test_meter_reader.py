@@ -8,6 +8,7 @@ from meter_reader import MeterReader
 def mock_rtlamr():
     proc = AsyncMock()
     proc.is_alive = True
+    proc.start = AsyncMock(return_value=True)
     proc.start_with_retry = AsyncMock(return_value=True)
     proc.stop = AsyncMock()
     return proc
@@ -243,10 +244,30 @@ class TestMeterReaderProcessRestart:
 
         await reader.run()
 
-        assert mock_rtlamr.start_with_retry.call_count >= 1
+        # rtl_tcp is alive, so rtlamr gets a single quick attempt
+        assert mock_rtlamr.start.call_count == 1
 
-    async def test_shutdown_on_failed_restart(self, reader, mock_rtlamr):
-        """If rtlamr can't restart, shutdown_event should be set."""
+    async def test_shutdown_on_failed_restart(self, reader, mock_rtlamr, mock_rtltcp):
+        """If rtlamr can't restart even after an rtl_tcp restart, shut down."""
+        mock_rtlamr.read_line = AsyncMock(return_value=None)
+        mock_rtlamr.is_alive = False
+        mock_rtlamr.start = AsyncMock(return_value=False)
+        mock_rtlamr.start_with_retry = AsyncMock(return_value=False)
+
+        with patch('meter_reader.usbutil.tickle_rtl_tcp'), \
+             patch('meter_reader.usbutil.reset_usb_device'):
+            await reader.run()
+
+        assert reader.shutdown_event.is_set()
+        mock_rtltcp.start_with_retry.assert_awaited_once()
+
+    async def test_remote_uses_retry_without_rtltcp_restart(self, sample_config, mock_rtlamr, mock_rtltcp):
+        """With a remote rtl_tcp there is nothing local to restart."""
+        reader = MeterReader(
+            config=sample_config, rtlamr=mock_rtlamr, rtltcp=mock_rtltcp,
+            reading_queue=asyncio.Queue(), shutdown_event=asyncio.Event(),
+            is_remote=True,
+        )
         mock_rtlamr.read_line = AsyncMock(return_value=None)
         mock_rtlamr.is_alive = False
         mock_rtlamr.start_with_retry = AsyncMock(return_value=False)
@@ -254,3 +275,179 @@ class TestMeterReaderProcessRestart:
         await reader.run()
 
         assert reader.shutdown_event.is_set()
+        mock_rtltcp.stop.assert_not_awaited()
+        mock_rtltcp.start_with_retry.assert_not_awaited()
+
+
+def _dying_rtlamr(reader, mock_rtlamr, deaths):
+    """read_line returns None (process death) `deaths` times, then shuts down."""
+    count = 0
+    async def fake_read_line():
+        nonlocal count
+        count += 1
+        if count > deaths:
+            reader.shutdown_event.set()
+        return None
+    mock_rtlamr.read_line = fake_read_line
+    mock_rtlamr.is_alive = False
+
+
+class TestMeterReaderStallRecovery:
+    async def test_registers_rtltcp_output_hook(self, reader, mock_rtltcp):
+        assert mock_rtltcp.on_output == reader._on_rtltcp_output
+
+    async def test_stall_marker_triggers_immediate_rtltcp_restart(
+        self, reader, mock_rtlamr, mock_rtltcp
+    ):
+        """After rtl_tcp prints 'worker cond timeout', the next rtlamr death restarts rtl_tcp."""
+        reader._on_rtltcp_output('worker cond timeout')
+        _dying_rtlamr(reader, mock_rtlamr, deaths=1)
+
+        with patch('meter_reader.usbutil.tickle_rtl_tcp'), \
+             patch('meter_reader.usbutil.reset_usb_device') as reset:
+            await reader.run()
+
+        mock_rtlamr.start.assert_not_awaited()
+        mock_rtltcp.stop.assert_awaited()
+        mock_rtltcp.start_with_retry.assert_awaited_once()
+        mock_rtlamr.start_with_retry.assert_awaited_once()
+        reset.assert_called_once_with(0)
+        assert reader._rtltcp_stalled is False
+
+    async def test_unrelated_rtltcp_output_ignored(self, reader):
+        reader._on_rtltcp_output('client accepted! localhost 40000')
+        assert reader._rtltcp_stalled is False
+
+    async def test_repeated_quick_deaths_restart_rtltcp(self, reader, mock_rtlamr, mock_rtltcp):
+        """rtlamr dying quickly twice in a row escalates to an rtl_tcp restart."""
+        _dying_rtlamr(reader, mock_rtlamr, deaths=2)
+
+        with patch('meter_reader.usbutil.tickle_rtl_tcp'), \
+             patch('meter_reader.usbutil.reset_usb_device'):
+            await reader.run()
+
+        assert mock_rtlamr.start.await_count == 1   # first death: plain restart
+        mock_rtltcp.start_with_retry.assert_awaited_once()  # second: escalate
+
+    async def test_slow_death_does_not_escalate(self, reader, mock_rtlamr, mock_rtltcp):
+        """rtlamr deaths long after startup are restarted individually."""
+        _dying_rtlamr(reader, mock_rtlamr, deaths=3)
+        clock = iter(range(0, 10_000, 100))  # 100s between each monotonic() call
+
+        with patch('meter_reader.time.monotonic', side_effect=lambda: next(clock)):
+            await reader.run()
+
+        assert mock_rtlamr.start.await_count == 3
+        mock_rtltcp.start_with_retry.assert_not_awaited()
+
+    async def test_reading_clears_stall_state(self, reader, mock_rtlamr):
+        reader._on_rtltcp_output('worker cond timeout')
+        reader._quick_deaths = 1
+        lines = iter([SCM_33])
+        async def fake_read_line():
+            try:
+                return next(lines)
+            except StopIteration:
+                reader.shutdown_event.set()
+                return None
+        mock_rtlamr.read_line = fake_read_line
+
+        await reader.run()
+
+        assert reader._rtltcp_stalled is False
+        assert reader._quick_deaths == 0
+
+    async def test_rtlamr_start_failure_escalates_without_retries(
+        self, reader, mock_rtlamr, mock_rtltcp
+    ):
+        """With rtl_tcp alive, one failed rtlamr start goes straight to an rtl_tcp restart."""
+        _dying_rtlamr(reader, mock_rtlamr, deaths=1)
+        mock_rtlamr.start = AsyncMock(return_value=False)
+
+        with patch('meter_reader.usbutil.tickle_rtl_tcp'), \
+             patch('meter_reader.usbutil.reset_usb_device') as reset:
+            await reader.run()
+
+        assert mock_rtlamr.start.await_count == 1
+        mock_rtltcp.start_with_retry.assert_awaited_once()
+        mock_rtlamr.start_with_retry.assert_awaited_once()
+        reset.assert_called_once()
+
+    async def test_usb_reset_skipped_when_disabled(self, sample_config, mock_rtlamr, mock_rtltcp):
+        sample_config['general']['disable_usb_reset'] = True
+        reader = MeterReader(
+            config=sample_config, rtlamr=mock_rtlamr, rtltcp=mock_rtltcp,
+            reading_queue=asyncio.Queue(), shutdown_event=asyncio.Event(),
+            is_remote=False,
+        )
+        reader._on_rtltcp_output('worker cond timeout')
+        _dying_rtlamr(reader, mock_rtlamr, deaths=1)
+
+        with patch('meter_reader.usbutil.tickle_rtl_tcp'), \
+             patch('meter_reader.usbutil.reset_usb_device') as reset:
+            await reader.run()
+
+        reset.assert_not_called()
+        mock_rtltcp.start_with_retry.assert_awaited_once()
+
+    async def test_failure_message_omits_usb_reset_when_disabled(
+        self, sample_config, mock_rtlamr, mock_rtltcp, caplog
+    ):
+        sample_config['general']['disable_usb_reset'] = True
+        reader = MeterReader(
+            config=sample_config, rtlamr=mock_rtlamr, rtltcp=mock_rtltcp,
+            reading_queue=asyncio.Queue(), shutdown_event=asyncio.Event(),
+            is_remote=False,
+        )
+        reader._on_rtltcp_output('worker cond timeout')
+        _dying_rtlamr(reader, mock_rtlamr, deaths=1)
+        mock_rtltcp.start_with_retry = AsyncMock(return_value=False)
+
+        with patch('meter_reader.usbutil.tickle_rtl_tcp'):
+            await reader.run()
+
+        assert reader.shutdown_event.is_set()
+        assert 'Failed to restart rtl_tcp — SDR may be unrecoverable' in caplog.text
+        assert 'USB reset' not in caplog.text
+
+    async def test_waits_for_device_before_restarting_rtltcp(
+        self, sample_config, mock_rtlamr, mock_rtltcp
+    ):
+        order = []
+        async def wait_for_device():
+            order.append('wait')
+            return True
+        async def rtltcp_start():
+            order.append('rtl_tcp')
+            return True
+        mock_rtltcp.start_with_retry = rtltcp_start
+        reader = MeterReader(
+            config=sample_config, rtlamr=mock_rtlamr, rtltcp=mock_rtltcp,
+            reading_queue=asyncio.Queue(), shutdown_event=asyncio.Event(),
+            is_remote=False, wait_for_device=wait_for_device,
+        )
+        reader._on_rtltcp_output('worker cond timeout')
+        _dying_rtlamr(reader, mock_rtlamr, deaths=1)
+
+        with patch('meter_reader.usbutil.tickle_rtl_tcp'), \
+             patch('meter_reader.usbutil.reset_usb_device'):
+            await reader.run()
+
+        assert order == ['wait', 'rtl_tcp']
+
+    async def test_shuts_down_when_device_never_returns(
+        self, sample_config, mock_rtlamr, mock_rtltcp
+    ):
+        reader = MeterReader(
+            config=sample_config, rtlamr=mock_rtlamr, rtltcp=mock_rtltcp,
+            reading_queue=asyncio.Queue(), shutdown_event=asyncio.Event(),
+            is_remote=False, wait_for_device=AsyncMock(return_value=False),
+        )
+        reader._on_rtltcp_output('worker cond timeout')
+        _dying_rtlamr(reader, mock_rtlamr, deaths=1)
+
+        with patch('meter_reader.usbutil.reset_usb_device'):
+            await reader.run()
+
+        assert reader.shutdown_event.is_set()
+        mock_rtltcp.start_with_retry.assert_not_awaited()

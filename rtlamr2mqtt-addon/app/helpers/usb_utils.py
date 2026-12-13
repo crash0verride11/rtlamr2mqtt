@@ -61,6 +61,60 @@ def get_device_by_index(index):
     return None
 
 
+async def wait_for_device(device_index, timeout=300.0, interval=1.0, stop_event=None):
+    """
+    Wait until an RTL-SDR device exists at device_index on the USB bus.
+
+    After a wedge/SIGKILL the dongle can drop off the bus and take minutes to
+    re-enumerate. Polling here lets rtl_tcp start as soon as it is back instead
+    of burning through rtl_tcp's start retries (and exiting) while it is gone.
+
+    Returns True once the device is present, False on timeout or if stop_event
+    is set while waiting.
+    """
+    loop = asyncio.get_running_loop()
+    start = loop.time()
+    warned = False
+    while True:
+        try:
+            devices = await asyncio.to_thread(find_rtl_sdr_devices)
+        except Exception as e:  # usb.core.USBError, NoBackendError, ...
+            logger.debug('USB device scan failed: %s', e)
+            devices = []
+
+        if device_index < len(devices):
+            if warned:
+                logger.info(
+                    'RTL-SDR device at index %d is back after %.0fs',
+                    device_index, loop.time() - start,
+                )
+            return True
+
+        elapsed = loop.time() - start
+        if elapsed >= timeout:
+            logger.error(
+                'RTL-SDR device at index %d did not appear within %.0fs (found %d device(s))',
+                device_index, timeout, len(devices),
+            )
+            return False
+        if not warned:
+            logger.warning(
+                'RTL-SDR device at index %d not found on the USB bus (found %d) — '
+                'waiting up to %.0fs for it to appear',
+                device_index, len(devices), timeout,
+            )
+            warned = True
+
+        if stop_event is not None:
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=interval)
+                return False  # shutdown requested
+            except asyncio.TimeoutError:
+                pass
+        else:
+            await asyncio.sleep(interval)
+
+
 def reset_usb_device(device_index):
     """
     Reset the USB device at the given index.
