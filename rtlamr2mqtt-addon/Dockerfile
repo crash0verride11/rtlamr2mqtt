@@ -5,10 +5,14 @@ WORKDIR /go/src/app
 
 # rtlamr is pinned: v0.9.5+ switched to slog logging and v0.9.6 pulled in a new
 # rtltcp client; v0.9.4 is the version this add-on has been validated against.
+# rtl-sdr (librtlsdr + rtl_tcp) is pinned to a release tag so rebuilds don't
+# silently pick up a new master. v2.0.3 includes 65f0658 "Fix application hang
+# on USB transfer errors".
+ARG RTLSDR_VERSION=v2.0.3
 RUN go install github.com/bemasher/rtlamr@v0.9.4 \
     && apt-get update \
     && apt-get install -y libusb-1.0-0-dev build-essential git cmake \
-    && git clone https://git.osmocom.org/rtl-sdr.git \
+    && git clone --depth 1 --branch ${RTLSDR_VERSION} https://gitea.osmocom.org/sdr/rtl-sdr.git \
     && cd rtl-sdr \
     && mkdir build && cd build \
     && cmake .. -DDETACH_KERNEL_DRIVER=ON -DENABLE_ZEROCOPY=OFF -Wno-dev \
