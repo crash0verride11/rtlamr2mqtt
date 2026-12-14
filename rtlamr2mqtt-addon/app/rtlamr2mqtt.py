@@ -40,6 +40,11 @@ logger = logging.getLogger('rtlamr2mqtt')
 # dongle can take a couple of minutes to re-enumerate.
 DEVICE_WAIT_TIMEOUT = 300.0
 
+# rtlamr prints the rtl_tcp gain count once it has connected. The format
+# depends on the version: 'main.go:125: GainCount: 29' up to v0.9.4, and
+# slog 'msg=rtl_tcp GainCount=29' from v0.9.5. Match the common prefix.
+RTLAMR_READY_PATTERN = 'GainCount'
+
 
 def setup_logging(verbosity: str):
     """Configure logging with the given verbosity level."""
@@ -145,29 +150,12 @@ async def main():
     rtlamr_proc = ManagedProcess(
         name='rtlamr',
         command=rtlamr_cmd,
-        ready_pattern='GainCount:',
+        ready_pattern=RTLAMR_READY_PATTERN,
         # rtlamr normally prints GainCount within milliseconds of connecting;
         # anything slower means rtl_tcp isn't answering.
         ready_timeout=10.0,
     )
 
-    # Start rtl_tcp if local
-    if not is_remote:
-        if not await rtltcp_proc.start_with_retry():
-            logger.critical('Failed to start rtl_tcp')
-            sys.exit(1)
-
-    # Tickle rtl_tcp to wake it up
-    await usbutil.tickle_rtl_tcp(rtltcp_host)
-
-    # Start rtlamr
-    if not await rtlamr_proc.start_with_retry():
-        logger.critical('Failed to start rtlamr')
-        if not is_remote:
-            await rtltcp_proc.stop()
-        sys.exit(1)
-
-    # Create reader and publisher
     reader = MeterReader(
         config=config,
         rtlamr=rtlamr_proc,
@@ -177,6 +165,17 @@ async def main():
         is_remote=is_remote,
         wait_for_device=wait_for_device if use_usb else None,
     )
+
+    # Start rtl_tcp (if local) and rtlamr with the same tickle-crash-aware
+    # sequence used on wake and recovery.
+    if not await reader.start_processes():
+        await rtlamr_proc.stop()
+        if not is_remote:
+            await rtltcp_proc.stop()
+        if shutdown_event.is_set():
+            sys.exit(0)
+        logger.critical('Failed to start rtl_tcp/rtlamr')
+        sys.exit(1)
 
     publisher = MQTTPublisher(
         config=config,

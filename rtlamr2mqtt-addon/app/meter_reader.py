@@ -28,6 +28,9 @@ _RTLTCP_STALL_MARKER = 'worker cond timeout'
 _QUICK_DEATH_WINDOW = 30.0
 _QUICK_DEATH_LIMIT = 2
 
+# Attempts at the full rtl_tcp -> tickle -> rtlamr start sequence.
+_MAX_START_ATTEMPTS = 3
+
 
 class MeterReader:
     """
@@ -232,27 +235,73 @@ class MeterReader:
         if do_reset:
             usbutil.reset_usb_device(self.config['general']['device_id'])
         await self.rtltcp.stop()
-        self._rtltcp_stalled = False
         self._quick_deaths = 0
 
-        if self.wait_for_device is not None and not await self.wait_for_device():
-            logger.error('RTL-SDR device is not present on the USB bus, shutting down')
-            return False
+        if await self.start_processes():
+            return True
+        logger.error(
+            'Failed to restart rtl_tcp and rtlamr%s — SDR may be unrecoverable, shutting down',
+            ' after USB reset' if do_reset else '',
+        )
+        return False
 
-        if not await self.rtltcp.start_with_retry():
-            logger.error(
-                'Failed to restart rtl_tcp%s — SDR may be unrecoverable, shutting down',
-                ' after USB reset' if do_reset else '',
+    async def start_processes(self) -> bool:
+        """
+        Start rtl_tcp (if local) and rtlamr from a stopped state. Used at
+        startup, on wake from sleep, and when recovering from a wedge.
+
+        Sequence per attempt: wait for the SDR on the USB bus, start rtl_tcp,
+        tickle it, pause, confirm rtl_tcp survived the tickle (it can crash on
+        the tickle's disconnect — a libusb mutex assertion has been observed),
+        then start rtlamr. A local rtlamr gets one try per attempt: against a
+        freshly started rtl_tcp it only fails if rtl_tcp is bad, so the next
+        attempt restarts rtl_tcp instead of retrying rtlamr.
+        Returns True on success, False if unrecoverable.
+        """
+        for attempt in range(1, _MAX_START_ATTEMPTS + 1):
+            if not self.is_remote:
+                self._rtltcp_stalled = False
+                if not self.rtltcp.is_alive:
+                    if self.wait_for_device is not None and not await self.wait_for_device():
+                        logger.error('RTL-SDR device is not present on the USB bus')
+                        return False
+                    if not await self.rtltcp.start_with_retry():
+                        logger.error('rtl_tcp failed to start')
+                        return False
+
+            logger.debug('Tickling rtl_tcp at %s', self.rtltcp_host)
+            await usbutil.tickle_rtl_tcp(self.rtltcp_host)
+            # Let rtl_tcp finish tearing down the tickle connection (or crash)
+            # before checking it and before rtlamr connects.
+            await asyncio.sleep(1.0)
+
+            if not self.is_remote and not self.rtltcp.is_alive:
+                logger.warning(
+                    'rtl_tcp exited after tickle (attempt %d/%d), restarting it',
+                    attempt, _MAX_START_ATTEMPTS,
+                )
+                continue
+
+            if self.is_remote:
+                started = await self.rtlamr.start_with_retry()
+            else:
+                started = await self.rtlamr.start()
+            if started:
+                if attempt > 1:
+                    logger.info('Processes started on attempt %d/%d', attempt, _MAX_START_ATTEMPTS)
+                self._mark_rtlamr_started()
+                return True
+
+            if self.is_remote:
+                return False
+            logger.warning(
+                'rtlamr failed to start (attempt %d/%d); rtl_tcp alive=%s — restarting rtl_tcp',
+                attempt, _MAX_START_ATTEMPTS, self.rtltcp.is_alive,
             )
-            return False
-        await usbutil.tickle_rtl_tcp(self.rtltcp_host)
-        await asyncio.sleep(1.0)
+            await self.rtltcp.stop()
 
-        if not await self.rtlamr.start_with_retry():
-            logger.error('Failed to start rtlamr after restarting rtl_tcp, shutting down')
-            return False
-        self._mark_rtlamr_started()
-        return True
+        logger.error('Failed to start processes after %d attempts', _MAX_START_ATTEMPTS)
+        return False
 
     async def _sleep_cycle(self):
         """
@@ -283,61 +332,6 @@ class MeterReader:
             return
 
         logger.info('Waking up, restarting processes')
-
-        # The tickle can cause rtl_tcp to exit on some hardware. If rtlamr then
-        # fails to connect, restart rtl_tcp and retry rather than giving up.
-        _MAX_WAKE_ATTEMPTS = 3
-        for attempt in range(1, _MAX_WAKE_ATTEMPTS + 1):
-            logger.info('Wake attempt %d/%d', attempt, _MAX_WAKE_ATTEMPTS)
-
-            # Restart rtl_tcp first (if local)
-            if not self.is_remote:
-                self._rtltcp_stalled = False
-                if self.wait_for_device is not None and not await self.wait_for_device():
-                    logger.error('RTL-SDR device is not present on the USB bus, shutting down')
-                    self.shutdown_event.set()
-                    return
-                if not await self.rtltcp.start_with_retry():
-                    logger.error('Failed to restart rtl_tcp after sleep, shutting down')
-                    self.shutdown_event.set()
-                    return
-                logger.debug('rtl_tcp alive after start: %s', self.rtltcp.is_alive)
-
-            # Tickle rtl_tcp to wake up the receiver
-            logger.debug('Tickling rtl_tcp at %s', self.rtltcp_host)
-            await usbutil.tickle_rtl_tcp(self.rtltcp_host)
-
-            # Brief pause so rtl_tcp can die (if the tickle kills it) before we
-            # check whether it is still alive and before rtlamr tries to connect.
-            await asyncio.sleep(1.0)
-
-            # If rtl_tcp exited after the tickle, loop back and restart it.
-            if not self.is_remote:
-                logger.debug('rtl_tcp alive after tickle+1s: %s', self.rtltcp.is_alive)
-                if not self.rtltcp.is_alive:
-                    logger.warning(
-                        'rtl_tcp exited after tickle (attempt %d/%d), restarting...',
-                        attempt, _MAX_WAKE_ATTEMPTS,
-                    )
-                    continue
-
-            # Restart rtlamr
-            logger.debug('Starting rtlamr (attempt %d/%d)', attempt, _MAX_WAKE_ATTEMPTS)
-            if await self.rtlamr.start_with_retry():
-                logger.info('Processes restarted successfully on wake attempt %d', attempt)
-                self._mark_rtlamr_started()
-                return  # success — back to the main reading loop
-
-            # rtlamr failed even though rtl_tcp looked alive.  Log rtl_tcp state
-            # to help diagnose whether it crashed between the check and rtlamr's
-            # first connection attempt, or whether rtlamr timed out for another reason.
-            rtltcp_alive = self.rtltcp.is_alive if not self.is_remote else 'n/a (remote)'
-            logger.warning(
-                'rtlamr failed to start (attempt %d/%d); rtl_tcp alive=%s — restarting rtl_tcp...',
-                attempt, _MAX_WAKE_ATTEMPTS, rtltcp_alive,
-            )
-            if not self.is_remote:
-                await self.rtltcp.stop()
-
-        logger.error('Failed to restart processes after sleep, shutting down')
-        self.shutdown_event.set()
+        if not await self.start_processes():
+            logger.error('Failed to restart processes after sleep, shutting down')
+            self.shutdown_event.set()

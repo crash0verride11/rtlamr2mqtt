@@ -3,7 +3,9 @@ FROM golang:1.24 AS go-builder
 
 WORKDIR /go/src/app
 
-RUN go install github.com/bemasher/rtlamr@latest \
+# rtlamr is pinned: v0.9.5+ switched to slog logging and v0.9.6 pulled in a new
+# rtltcp client; v0.9.4 is the version this add-on has been validated against.
+RUN go install github.com/bemasher/rtlamr@v0.9.4 \
     && apt-get update \
     && apt-get install -y libusb-1.0-0-dev build-essential git cmake \
     && git clone https://git.osmocom.org/rtl-sdr.git \
