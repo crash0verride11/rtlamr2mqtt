@@ -31,6 +31,13 @@ _QUICK_DEATH_LIMIT = 2
 # Attempts at the full rtl_tcp -> tickle -> rtlamr start sequence.
 _MAX_START_ATTEMPTS = 3
 
+# rtl_tcp prints this when it can see the dongle but cannot open it (e.g.
+# 'usb_open error -4' after the dongle re-enumerated with a new USB address
+# whose /dev node the container doesn't have). Retrying in-process has never
+# fixed this; a container restart has, so give up quickly and exit non-zero.
+_RTLTCP_OPEN_FAILURE_MARKER = 'Failed to open rtlsdr device'
+_OPEN_FAILURE_LIMIT = 2
+
 
 class MeterReader:
     """
@@ -265,8 +272,29 @@ class MeterReader:
                     if self.wait_for_device is not None and not await self.wait_for_device():
                         logger.error('RTL-SDR device is not present on the USB bus')
                         return False
-                    if not await self.rtltcp.start_with_retry():
-                        logger.error('rtl_tcp failed to start')
+                    open_failures = 0
+
+                    def give_up(output: list[str]) -> bool:
+                        nonlocal open_failures
+                        if not any(_RTLTCP_OPEN_FAILURE_MARKER in line for line in output):
+                            open_failures = 0
+                            return False
+                        open_failures += 1
+                        logger.warning(
+                            'rtl_tcp could not open the SDR (%d/%d): %s',
+                            open_failures, _OPEN_FAILURE_LIMIT,
+                            usbutil.describe_device_node(self.config['general']['device_id']),
+                        )
+                        return open_failures >= _OPEN_FAILURE_LIMIT
+
+                    if not await self.rtltcp.start_with_retry(give_up=give_up):
+                        if open_failures >= _OPEN_FAILURE_LIMIT:
+                            logger.error(
+                                'rtl_tcp cannot open the SDR — exiting so the container '
+                                'restarts with fresh USB device nodes',
+                            )
+                        else:
+                            logger.error('rtl_tcp failed to start')
                         return False
 
             logger.debug('Tickling rtl_tcp at %s', self.rtltcp_host)

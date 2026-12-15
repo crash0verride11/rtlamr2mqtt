@@ -55,6 +55,8 @@ class ManagedProcess:
         self.on_output = on_output
         self._process: asyncio.subprocess.Process | None = None
         self._drain_task: asyncio.Task | None = None
+        # Output lines seen during the most recent start() attempt.
+        self.last_output: list[str] = []
 
     @property
     def is_alive(self) -> bool:
@@ -90,6 +92,7 @@ class ManagedProcess:
 
         # Wait for ready pattern with timeout
         startup_lines: list[str] = []
+        self.last_output = startup_lines
         try:
             ready = await asyncio.wait_for(
                 self._wait_for_ready(startup_lines),
@@ -234,15 +237,24 @@ class ManagedProcess:
         await self.stop()
         return await self.start()
 
-    async def start_with_retry(self) -> bool:
+    async def start_with_retry(
+        self, give_up: Callable[[list[str]], bool] | None = None,
+    ) -> bool:
         """
         Try to start the process, retrying with backoff on failure.
-        Returns True if the process started successfully, False if all retries exhausted.
+
+        give_up: optional predicate called with the output of a failed attempt
+        (see last_output) before each retry; returning True stops retrying.
+        Returns True if the process started successfully, False if all retries
+        are exhausted or give_up asked to stop.
         """
         if await self.start():
             return True
 
         for attempt in range(self.max_retries):
+            if give_up is not None and give_up(self.last_output):
+                logger.error('%s: giving up on retries', self.name)
+                return False
             delay = self.backoff[min(attempt, len(self.backoff) - 1)]
             logger.warning(
                 '%s failed to start, retry %d/%d in %.1fs',

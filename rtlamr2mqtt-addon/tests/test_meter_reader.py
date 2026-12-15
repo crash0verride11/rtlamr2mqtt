@@ -24,7 +24,7 @@ def mock_rtltcp():
     async def stop():
         state['alive'] = False
 
-    async def start():
+    async def start(give_up=None):
         state['alive'] = True
         return True
 
@@ -153,7 +153,7 @@ class TestMeterReaderSleepCycle:
         shutdown = asyncio.Event()
 
         rtltcp_start_count = 0
-        async def rtltcp_start_with_retry():
+        async def rtltcp_start_with_retry(give_up=None):
             nonlocal rtltcp_start_count
             rtltcp_start_count += 1
             return True
@@ -430,7 +430,7 @@ class TestMeterReaderStallRecovery:
         async def wait_for_device():
             order.append('wait')
             return True
-        async def rtltcp_start():
+        async def rtltcp_start(give_up=None):
             order.append('rtl_tcp')
             mock_rtltcp.state['alive'] = True
             return True
@@ -525,3 +525,55 @@ class TestRtlamrReadyPattern:
     def test_matches_old_and_slog_formats(self, line):
         from rtlamr2mqtt import RTLAMR_READY_PATTERN
         assert RTLAMR_READY_PATTERN in line
+
+
+OPEN_FAIL_OUTPUT = [
+    'Found 1 device(s):',
+    '0:  , , SN:',
+    'Using device 0: Generic RTL2832U',
+    'usb_open error -4',
+    'Failed to open rtlsdr device #0.',
+]
+
+
+class TestRtltcpOpenFailure:
+    async def test_gives_up_after_two_open_failures(self, reader, mock_rtlamr, mock_rtltcp, caplog):
+        """usb_open failures stop rtl_tcp retries after 2 attempts and log the device node."""
+        mock_rtltcp.state['alive'] = False
+        verdicts = []
+        async def start_with_retry(give_up=None):
+            # Simulate ManagedProcess: first attempt + retries, asking give_up each time.
+            for _ in range(6):
+                verdict = give_up(OPEN_FAIL_OUTPUT)
+                verdicts.append(verdict)
+                if verdict:
+                    return False
+            return False
+        mock_rtltcp.start_with_retry = start_with_retry
+
+        with patch('meter_reader.usbutil.tickle_rtl_tcp'), \
+             patch('meter_reader.usbutil.describe_device_node',
+                   return_value='bus 1 address 7: /dev/bus/usb/001/007 MISSING') as describe:
+            assert await reader.start_processes() is False
+
+        assert verdicts == [False, True]
+        assert describe.call_count == 2
+        assert '/dev/bus/usb/001/007 MISSING' in caplog.text
+        assert 'exiting so the container restarts' in caplog.text
+        mock_rtlamr.start.assert_not_awaited()
+
+    async def test_other_failures_do_not_give_up(self, reader, mock_rtltcp):
+        mock_rtltcp.state['alive'] = False
+        verdicts = []
+        async def start_with_retry(give_up=None):
+            for output in (OPEN_FAIL_OUTPUT, ['No supported devices found.'], OPEN_FAIL_OUTPUT):
+                verdicts.append(give_up(output))
+            return False
+        mock_rtltcp.start_with_retry = start_with_retry
+
+        with patch('meter_reader.usbutil.tickle_rtl_tcp'), \
+             patch('meter_reader.usbutil.describe_device_node', return_value='x'):
+            assert await reader.start_processes() is False
+
+        # a non-open failure in between resets the consecutive count
+        assert verdicts == [False, False, False]

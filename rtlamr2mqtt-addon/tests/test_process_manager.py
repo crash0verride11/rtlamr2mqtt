@@ -265,3 +265,32 @@ class TestManagedProcessDrain:
         assert await proc.start() is True
         assert proc._drain_task is None
         await proc.stop()
+
+
+class TestManagedProcessGiveUp:
+    async def test_give_up_stops_retries(self, tmp_path):
+        script = tmp_path / 'openfail.sh'
+        script.write_text('#!/bin/bash\necho "usb_open error -4"\nexit 1\n')
+        script.chmod(0o755)
+        seen = []
+        def give_up(output):
+            seen.append(list(output))
+            return len(seen) >= 2
+        proc = ManagedProcess(
+            name='openfail', command=[str(script)], ready_pattern='READY',
+            ready_timeout=2.0, max_retries=5, backoff=[0.01],
+        )
+        assert await proc.start_with_retry(give_up=give_up) is False
+        assert len(seen) == 2          # 2 attempts, not 6
+        assert seen[0] == ['usb_open error -4']
+
+    async def test_last_output_records_startup_lines(self, mock_script_dir):
+        proc = ManagedProcess(
+            name='rtl_tcp',
+            command=[os.path.join(mock_script_dir, 'rtl_tcp')],
+            ready_pattern='listening...',
+            ready_timeout=10.0,
+        )
+        assert await proc.start() is True
+        assert proc.last_output[-1] == 'listening...'
+        await proc.stop()

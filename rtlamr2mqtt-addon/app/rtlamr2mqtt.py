@@ -84,8 +84,17 @@ async def main():
 
     # Signal handlers
     loop = asyncio.get_event_loop()
+    # A shutdown not caused by a signal is a failure: exit non-zero so the
+    # container restart policy / Supervisor treats it as a crash.
+    stop_requested = False
+
+    def request_stop():
+        nonlocal stop_requested
+        stop_requested = True
+        shutdown_event.set()
+
     for sig in (signal.SIGTERM, signal.SIGINT):
-        loop.add_signal_handler(sig, shutdown_event.set)
+        loop.add_signal_handler(sig, request_stop)
 
     # Determine if rtl_tcp is remote
     rtltcp_host = config['general']['rtltcp_host']
@@ -199,6 +208,8 @@ async def main():
     if not is_remote:
         await rtltcp_proc.stop()
     logger.info('Goodbye!')
+    if not stop_requested:
+        sys.exit(1)
 
 
 if __name__ == '__main__':

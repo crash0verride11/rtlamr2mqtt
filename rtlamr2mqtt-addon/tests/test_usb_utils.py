@@ -130,3 +130,38 @@ class TestWaitForDevice:
         stop.set()
         with patch('helpers.usb_utils.find_rtl_sdr_devices', return_value=[]):
             assert await wait_for_device(0, timeout=60.0, interval=10.0, stop_event=stop) is False
+
+
+class TestDescribeDeviceNode:
+    def _dev(self, bus=1, address=7):
+        dev = MagicMock()
+        dev.bus, dev.address = bus, address
+        return dev
+
+    def test_missing_node(self):
+        from helpers.usb_utils import describe_device_node
+        with patch('helpers.usb_utils.get_device_by_index', return_value=self._dev()), \
+             patch('helpers.usb_utils.os.path.exists', return_value=False), \
+             patch('helpers.usb_utils.os.listdir', return_value=['001', '005']):
+            msg = describe_device_node(0)
+        assert '/dev/bus/usb/001/007 MISSING' in msg
+        assert 'nodes in /dev/bus/usb/001: 001, 005' in msg
+
+    def test_existing_node(self):
+        from helpers.usb_utils import describe_device_node
+        with patch('helpers.usb_utils.get_device_by_index', return_value=self._dev()), \
+             patch('helpers.usb_utils.os.path.exists', return_value=True), \
+             patch('helpers.usb_utils.os.access', return_value=True), \
+             patch('helpers.usb_utils.os.listdir', return_value=['001', '007']):
+            msg = describe_device_node(0)
+        assert '/dev/bus/usb/001/007 exists (rw)' in msg
+
+    def test_no_device(self):
+        from helpers.usb_utils import describe_device_node
+        with patch('helpers.usb_utils.get_device_by_index', return_value=None):
+            assert 'no RTL-SDR device at index 0' == describe_device_node(0)
+
+    def test_scan_error(self):
+        from helpers.usb_utils import describe_device_node
+        with patch('helpers.usb_utils.get_device_by_index', side_effect=Exception('no backend')):
+            assert 'USB scan failed' in describe_device_node(0)

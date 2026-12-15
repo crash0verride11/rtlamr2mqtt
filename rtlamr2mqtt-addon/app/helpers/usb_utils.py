@@ -115,6 +115,38 @@ async def wait_for_device(device_index, timeout=300.0, interval=1.0, stop_event=
             await asyncio.sleep(interval)
 
 
+def describe_device_node(device_index):
+    """
+    Describe the usbfs device node for the RTL-SDR at device_index, for
+    diagnosing usb_open failures inside a container.
+
+    libusb finds devices through sysfs but opens them through
+    /dev/bus/usb/<bus>/<address>. With `docker run --device /dev/bus/usb`,
+    the container's /dev only gets the nodes (and cgroup permission for them)
+    that existed when the container started, so a dongle that re-enumerates
+    with a new address is visible but cannot be opened.
+    """
+    try:
+        device = get_device_by_index(device_index)
+    except Exception as e:  # usb.core.USBError, NoBackendError, ...
+        return f'USB scan failed: {e}'
+    if device is None:
+        return f'no RTL-SDR device at index {device_index}'
+
+    bus_dir = f'/dev/bus/usb/{device.bus:03d}'
+    node = f'{bus_dir}/{device.address:03d}'
+    if os.path.exists(node):
+        access = 'rw' if os.access(node, os.R_OK | os.W_OK) else 'NOT rw'
+        status = f'exists ({access})'
+    else:
+        status = 'MISSING'
+    try:
+        present = ', '.join(sorted(os.listdir(bus_dir))) or 'none'
+    except OSError as e:
+        present = f'unreadable ({e.strerror})'
+    return f'bus {device.bus} address {device.address}: {node} {status}; nodes in {bus_dir}: {present}'
+
+
 def reset_usb_device(device_index):
     """
     Reset the USB device at the given index.
