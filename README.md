@@ -75,7 +75,8 @@ When running as an add-on, MQTT broker settings are automatically obtained from 
 ```bash
 docker run --name rtlamr2mqtt \
   -v /path/to/rtlamr2mqtt.yaml:/etc/rtlamr2mqtt.yaml:ro \
-  --device /dev/bus/usb:/dev/bus/usb \
+  -v /dev/bus/usb:/dev/bus/usb \
+  --device-cgroup-rule='c 189:* rmw' \
   --restart unless-stopped \
   allangood/rtlamr2mqtt
 ```
@@ -88,11 +89,16 @@ services:
     image: allangood/rtlamr2mqtt
     container_name: rtlamr2mqtt
     restart: unless-stopped
-    devices:
-      - /dev/bus/usb:/dev/bus/usb
+    device_cgroup_rules:
+      - 'c 189:* rmw'
     volumes:
+      - /dev/bus/usb:/dev/bus/usb
       - /path/to/rtlamr2mqtt.yaml:/etc/rtlamr2mqtt.yaml:ro
 ```
+
+Mount `/dev/bus/usb` as a volume rather than with `--device` / `devices:`. `--device` copies the USB device nodes once, when the container starts. If the dongle drops off the bus and comes back, it gets a new address that the container has no node for, and `rtl_tcp` fails with `usb_open error -4` until the container is restarted. The cgroup rule allows access to USB devices (character major 189). Note that this gives the container access to every USB device on the host, including ones plugged in later.
+
+Keep the `unless-stopped` restart policy: when the dongle can't be recovered, the application exits so that the container restarts.
 
 ## Configuration
 

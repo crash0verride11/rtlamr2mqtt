@@ -536,6 +536,9 @@ OPEN_FAIL_OUTPUT = [
 ]
 
 
+NO_DEVICE_OUTPUT = ['No supported devices found.']
+
+
 class TestRtltcpOpenFailure:
     async def test_gives_up_after_two_open_failures(self, reader, mock_rtlamr, mock_rtltcp, caplog):
         """usb_open failures stop rtl_tcp retries after 2 attempts and log the device node."""
@@ -552,28 +555,93 @@ class TestRtltcpOpenFailure:
         mock_rtltcp.start_with_retry = start_with_retry
 
         with patch('meter_reader.usbutil.tickle_rtl_tcp'), \
+             patch('meter_reader.usbutil.is_device_node_missing', return_value=False), \
              patch('meter_reader.usbutil.describe_device_node',
-                   return_value='bus 1 address 7: /dev/bus/usb/001/007 MISSING') as describe:
+                   return_value='bus 1 address 7: open(O_RDWR) FAILED') as describe:
             assert await reader.start_processes() is False
 
         assert verdicts == [False, True]
         assert describe.call_count == 2
-        assert '/dev/bus/usb/001/007 MISSING' in caplog.text
+        assert 'open(O_RDWR) FAILED' in caplog.text
         assert 'exiting so the container restarts' in caplog.text
         mock_rtlamr.start.assert_not_awaited()
 
     async def test_other_failures_do_not_give_up(self, reader, mock_rtltcp):
+        """Unrelated failures use the normal retries and don't count as open failures."""
         mock_rtltcp.state['alive'] = False
         verdicts = []
         async def start_with_retry(give_up=None):
-            for output in (OPEN_FAIL_OUTPUT, ['No supported devices found.'], OPEN_FAIL_OUTPUT):
+            for output in (['bind error'], OPEN_FAIL_OUTPUT, ['bind error'], OPEN_FAIL_OUTPUT):
                 verdicts.append(give_up(output))
             return False
         mock_rtltcp.start_with_retry = start_with_retry
 
         with patch('meter_reader.usbutil.tickle_rtl_tcp'), \
+             patch('meter_reader.usbutil.is_device_node_missing', return_value=False), \
              patch('meter_reader.usbutil.describe_device_node', return_value='x'):
             assert await reader.start_processes() is False
 
-        # a non-open failure in between resets the consecutive count
-        assert verdicts == [False, False, False]
+        # an unrelated failure in between doesn't reset the count
+        assert verdicts == [False, False, False, True]
+
+    async def test_missing_node_gives_up_at_once(self, reader, mock_rtltcp, caplog):
+        """No node for the dongle's new address: only a container restart helps."""
+        mock_rtltcp.state['alive'] = False
+        verdicts = []
+        async def start_with_retry(give_up=None):
+            verdicts.append(give_up(OPEN_FAIL_OUTPUT))
+            return False
+        mock_rtltcp.start_with_retry = start_with_retry
+
+        with patch('meter_reader.usbutil.is_device_node_missing', return_value=True), \
+             patch('meter_reader.usbutil.describe_device_node', return_value='x'):
+            assert await reader.start_processes() is False
+
+        assert verdicts == [True]
+        assert 'no device node for it' in caplog.text
+
+    def _scripted_starts(self, mock_rtltcp, outputs):
+        """start_with_retry that fails with each output in turn, then succeeds."""
+        outputs = list(outputs)
+        async def start_with_retry(give_up=None):
+            while outputs:
+                if give_up(outputs.pop(0)):
+                    return False
+            mock_rtltcp.state['alive'] = True
+            return True
+        mock_rtltcp.state['alive'] = False
+        mock_rtltcp.start_with_retry = AsyncMock(side_effect=start_with_retry)
+
+    async def test_dongle_off_the_bus_waits_instead_of_backing_off(self, reader, mock_rtltcp):
+        """2026-12-17: open failure, gone, gone, then back at a new address."""
+        reader.wait_for_device = AsyncMock(return_value=True)
+        self._scripted_starts(mock_rtltcp, [OPEN_FAIL_OUTPUT, NO_DEVICE_OUTPUT, NO_DEVICE_OUTPUT])
+
+        with patch('meter_reader.usbutil.tickle_rtl_tcp'), \
+             patch('meter_reader._NO_DEVICE_INTERVAL', 0), \
+             patch('meter_reader.usbutil.is_device_node_missing', return_value=False), \
+             patch('meter_reader.usbutil.describe_device_node', return_value='x'):
+            assert await reader.start_processes() is True
+
+        assert reader.wait_for_device.await_count == 3
+        assert mock_rtltcp.start_with_retry.await_count == 3
+
+    async def test_no_device_polling_is_bounded(self, reader, mock_rtltcp):
+        """sysfs lists a device rtl_tcp never finds: eventually give up."""
+        reader.wait_for_device = AsyncMock(return_value=True)
+        self._scripted_starts(mock_rtltcp, [NO_DEVICE_OUTPUT] * 100)
+
+        with patch('meter_reader._NO_DEVICE_INTERVAL', 0):
+            assert await reader.start_processes() is False
+
+        assert mock_rtltcp.start_with_retry.await_count == 31
+
+    async def test_shutdown_stops_no_device_polling(self, reader, mock_rtltcp):
+        reader.wait_for_device = AsyncMock(return_value=True)
+        self._scripted_starts(mock_rtltcp, [NO_DEVICE_OUTPUT] * 100)
+        reader.shutdown_event.set()
+
+        with patch('meter_reader._NO_DEVICE_INTERVAL', 0):
+            assert await reader.start_processes() is False
+
+        assert mock_rtltcp.start_with_retry.await_count == 1

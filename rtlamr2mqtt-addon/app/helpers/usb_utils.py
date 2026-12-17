@@ -10,13 +10,18 @@ import re
 import socket
 import stat
 import logging
-import time
+from dataclasses import dataclass
 from random import randrange
 from struct import pack
-import usb.core
+
+# Devices are read from sysfs rather than through pyusb/libusb. libusb caches
+# its device list per process and refreshes it from udevd hotplug events, which
+# don't reach a container, so after the dongle re-enumerates a long-running
+# process keeps seeing it at its old address.
+_SYSFS_USB_DEVICES = '/sys/bus/usb/devices'
+_USBFS_ROOT = '/dev/bus/usb'
 
 # USBDEVFS_RESET ioctl — equivalent to the usbreset utility.
-# Operates below libusb and works when libusb_reset_device() itself fails.
 _USBDEVFS_RESET = ord('U') << 8 | 20  # _IO('U', 20) = 21780
 
 logger = logging.getLogger('rtlamr2mqtt')
@@ -35,27 +40,71 @@ def load_id_file(sdl_ids_file):
     return device_ids
 
 
+@dataclass(frozen=True)
+class UsbDevice:
+    """A USB device as the kernel currently sees it."""
+    name: str     # sysfs name: bus-port[.port...], e.g. '1-1.4'
+    bus: int
+    address: int  # changes every time the device re-enumerates
+    vendor_id: int
+    product_id: int
+
+    @property
+    def node(self):
+        """Path of the usbfs node libusb opens for this device."""
+        return f'{_USBFS_ROOT}/{self.bus:03d}/{self.address:03d}'
+
+
+def _read_sysfs(name, attribute):
+    with open(f'{_SYSFS_USB_DEVICES}/{name}/{attribute}', encoding='ascii') as f:
+        return f.read().strip()
+
+
 def find_rtl_sdr_devices():
     """
-    Find all connected RTL-SDR devices.
-    Returns a list of pyusb device objects.
+    Find all RTL-SDR devices currently on the USB bus.
+
+    Returns a list of UsbDevice in the order rtl_tcp numbers them (its -d
+    index): libusb adds each device to the head of its list while walking them
+    in sysfs path order, so the result is in reverse path order.
     """
     sdl_file_path = os.path.join(os.path.dirname(__file__), 'sdl_ids.txt')
-    known_ids = load_id_file(sdl_file_path)
-    devices_found = []
-    for dev in usb.core.find(find_all=True):
-        for known_dev in known_ids:
-            vid, pid = known_dev.split(':')
-            if dev.idVendor == int(vid, 16) and dev.idProduct == int(pid, 16):
-                devices_found.append(dev)
-                break
-    return devices_found
+    known_ids = {
+        tuple(int(part, 16) for part in known.split(':'))
+        for known in load_id_file(sdl_file_path)
+    }
+    try:
+        names = os.listdir(_SYSFS_USB_DEVICES)
+    except OSError as e:
+        logger.debug('Cannot list USB devices: %s', e)
+        return []
+    found = []
+    for name in names:
+        if ':' in name:
+            continue  # an interface, not a device
+        try:
+            device = UsbDevice(
+                name=name,
+                bus=int(_read_sysfs(name, 'busnum')),
+                address=int(_read_sysfs(name, 'devnum')),
+                vendor_id=int(_read_sysfs(name, 'idVendor'), 16),
+                product_id=int(_read_sysfs(name, 'idProduct'), 16),
+            )
+        except (OSError, ValueError):
+            continue  # disappeared while being read
+        if (device.vendor_id, device.product_id) in known_ids:
+            found.append(device)
+    found.sort(
+        key=lambda d: os.path.realpath(f'{_SYSFS_USB_DEVICES}/{d.name}').split('/'),
+        reverse=True,
+    )
+    return found
 
 
 def get_device_by_index(index):
     """
     Get the RTL-SDR device at the given index.
-    Returns the pyusb device object, or None if index is out of range.
+    Returns a UsbDevice, or None if index is out of range.
     """
     devices = find_rtl_sdr_devices()
     if index < len(devices):
@@ -78,12 +127,7 @@ async def wait_for_device(device_index, timeout=300.0, interval=1.0, stop_event=
     start = loop.time()
     warned = False
     while True:
-        try:
-            devices = await asyncio.to_thread(find_rtl_sdr_devices)
-        except Exception as e:  # usb.core.USBError, NoBackendError, ...
-            logger.debug('USB device scan failed: %s', e)
-            devices = []
-
+        devices = await asyncio.to_thread(find_rtl_sdr_devices)
         if device_index < len(devices):
             if warned:
                 logger.info(
@@ -154,28 +198,12 @@ def _probe_node(node, bus, address):
     return ', '.join(parts)
 
 
-def _sysfs_summary(device):
-    """Sysfs name, devnum and interface-0 driver for a pyusb device."""
+def _interface_driver(device):
+    """Name of the kernel driver bound to interface 0, or 'none'."""
     try:
-        ports = device.port_numbers
-    except Exception:
-        ports = None
-    if not ports:
-        return 'sysfs ?'
-    name = f'{device.bus}-{".".join(str(p) for p in ports)}'
-    base = f'/sys/bus/usb/devices/{name}'
-    parts = [f'sysfs {name}']
-    try:
-        with open(f'{base}/devnum', encoding='ascii') as f:
-            parts.append(f'devnum {f.read().strip()}')
+        return os.path.basename(os.readlink(f'{_SYSFS_USB_DEVICES}/{device.name}:1.0/driver'))
     except OSError:
-        parts.append('devnum ?')
-    try:
-        driver = os.path.basename(os.readlink(f'{base}:1.0/driver'))
-    except OSError:
-        driver = 'none'
-    parts.append(f'iface0 driver {driver}')
-    return ', '.join(parts)
+        return 'none'
 
 
 def describe_device_node(device_index):
@@ -184,65 +212,58 @@ def describe_device_node(device_index):
     rtl_tcp `usb_open error` failures inside a container.
 
     libusb finds devices through sysfs but opens them through
-    /dev/bus/usb/<bus>/<address>. Reports the sysfs view (name, devnum,
-    interface driver), whether the node exists, whether its char device
-    number matches the bus/address, and the result of really opening it.
+    /dev/bus/usb/<bus>/<address>. Reports the device's current address and
+    interface driver, whether the node exists, whether its char device number
+    matches the bus/address, and the result of really opening it.
     """
-    try:
-        device = get_device_by_index(device_index)
-    except Exception as e:  # usb.core.USBError, NoBackendError, ...
-        return f'USB scan failed: {e}'
+    device = get_device_by_index(device_index)
     if device is None:
         return f'no RTL-SDR device at index {device_index}'
 
-    bus_dir = f'/dev/bus/usb/{device.bus:03d}'
-    node = f'{bus_dir}/{device.address:03d}'
-    status = _probe_node(node, device.bus, device.address)
+    bus_dir = os.path.dirname(device.node)
+    status = _probe_node(device.node, device.bus, device.address)
     try:
         present = ', '.join(sorted(os.listdir(bus_dir))) or 'none'
     except OSError as e:
         present = f'unreadable ({e.strerror})'
     return (
-        f'bus {device.bus} address {device.address} ({_sysfs_summary(device)}): '
+        f'bus {device.bus} address {device.address} '
+        f'(sysfs {device.name}, iface0 driver {_interface_driver(device)}): '
         f'{status}; nodes in {bus_dir}: {present}'
     )
 
 
+def is_device_node_missing(device_index):
+    """
+    True if the RTL-SDR is on the bus but this container has no usbfs node for
+    its current address. Retrying can't fix that: with `docker --device` the
+    nodes are copied once, when the container starts.
+    """
+    device = get_device_by_index(device_index)
+    return device is not None and not os.path.exists(device.node)
+
+
 def reset_usb_device(device_index):
     """
-    Reset the USB device at the given index.
-    Tries libusb reset first; falls back to USBDEVFS_RESET ioctl (usbreset-level)
-    when the device is too stuck for libusb to reach — e.g. after a SIGKILL left
-    the kernel USB driver state corrupted (usb_open error -4, I/O Error on reset).
-    Returns True if any reset method succeeded.
+    Reset the USB device at the given index with the USBDEVFS_RESET ioctl
+    (what usbreset and libusb_reset_device use).
+    Returns True if the reset succeeded.
     """
     device = get_device_by_index(device_index)
     if device is None:
         logger.warning('No RTL-SDR device found at index %d', device_index)
         return False
-
     try:
-        device.reset()
-        logger.info('USB device at index %d reset successfully', device_index)
-        return True
-    except usb.core.USBError as e:
-        logger.warning(
-            'libusb reset failed for device %d: %s — trying ioctl reset', device_index, e
-        )
-
-    # Fallback: USBDEVFS_RESET ioctl via /dev/bus/usb/<bus>/<address>.
-    # This is what the usbreset utility does and works at a lower level than
-    # libusb when the kernel driver state is too corrupted for libusb to succeed.
-    try:
-        dev_path = f'/dev/bus/usb/{device.bus:03d}/{device.address:03d}'
-        with open(dev_path, 'wb') as f:
-            fcntl.ioctl(f, _USBDEVFS_RESET, 0)
-        logger.info('USB device at index %d reset via ioctl', device_index)
-        time.sleep(2.0)  # allow the device to re-enumerate
-        return True
-    except Exception as e:
-        logger.warning('ioctl reset also failed for device %d: %s', device_index, e)
+        fd = os.open(device.node, os.O_RDWR | os.O_CLOEXEC)
+        try:
+            fcntl.ioctl(fd, _USBDEVFS_RESET, 0)
+        finally:
+            os.close(fd)
+    except OSError as e:
+        logger.warning('USB reset failed for device %d: %s', device_index, e)
         return False
+    logger.info('USB device at index %d reset successfully', device_index)
+    return True
 
 
 async def tickle_rtl_tcp(remote_server):

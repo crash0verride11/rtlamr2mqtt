@@ -1,7 +1,51 @@
+import errno
 import os
+import shutil
 import pytest
 from unittest.mock import patch, MagicMock, AsyncMock
+import helpers.usb_utils as uu
 from helpers.usb_utils import load_id_file, find_rtl_sdr_devices, get_device_by_index, tickle_rtl_tcp
+
+
+class FakeUsb:
+    """A fake /sys/bus/usb/devices and /dev/bus/usb in a temp directory."""
+
+    def __init__(self, root):
+        self.real = root / 'sys' / 'devices'
+        self.sysfs = root / 'sys' / 'bus'
+        self.dev = root / 'dev'
+        for d in (self.real, self.sysfs, self.dev / '001'):
+            d.mkdir(parents=True)
+
+    def plug(self, name, address, vid_pid='0bda:2838', node=True):
+        """Add a device, or move an existing one to a new address."""
+        vid, pid = vid_pid.split(':')
+        d = self.real / name
+        d.mkdir(exist_ok=True)
+        for attr, value in (('busnum', '1'), ('devnum', str(address)),
+                            ('idVendor', vid), ('idProduct', pid)):
+            (d / attr).write_text(value + '\n')
+        link = self.sysfs / name
+        if not link.exists():
+            link.symlink_to(d)
+        if node:
+            self.add_node(address)
+
+    def unplug(self, name):
+        (self.sysfs / name).unlink()
+        shutil.rmtree(self.real / name)
+
+    def add_node(self, address):
+        # /dev/null stands in for the usbfs node: a char device we can open.
+        (self.dev / '001' / f'{address:03d}').symlink_to('/dev/null')
+
+
+@pytest.fixture
+def fake_usb(tmp_path):
+    fake = FakeUsb(tmp_path)
+    with patch.object(uu, '_SYSFS_USB_DEVICES', str(fake.sysfs)), \
+         patch.object(uu, '_USBFS_ROOT', str(fake.dev)):
+        yield fake
 
 
 class TestLoadIdFile:
@@ -19,55 +63,56 @@ class TestLoadIdFile:
 
 
 class TestFindRtlSdrDevices:
-    @patch('helpers.usb_utils.usb.core.find')
-    def test_finds_matching_device(self, mock_find):
-        mock_dev = MagicMock()
-        mock_dev.idVendor = 0x0bda
-        mock_dev.idProduct = 0x2838
-        mock_find.return_value = [mock_dev]
-        devices = find_rtl_sdr_devices()
-        assert len(devices) == 1
+    def test_finds_matching_device(self, fake_usb):
+        fake_usb.plug('1-1.4', 31)
+        (fake_usb.sysfs / '1-1.4:1.0').mkdir()  # interfaces are not devices
+        [device] = find_rtl_sdr_devices()
+        assert (device.name, device.bus, device.address) == ('1-1.4', 1, 31)
+        assert device.node.endswith('/001/031')
 
-    @patch('helpers.usb_utils.usb.core.find')
-    def test_no_devices(self, mock_find):
-        mock_find.return_value = []
-        devices = find_rtl_sdr_devices()
-        assert len(devices) == 0
+    def test_no_devices(self, fake_usb):
+        assert find_rtl_sdr_devices() == []
 
-    @patch('helpers.usb_utils.usb.core.find')
-    def test_ignores_non_rtlsdr(self, mock_find):
-        mock_dev = MagicMock()
-        mock_dev.idVendor = 0xFFFF
-        mock_dev.idProduct = 0xFFFF
-        mock_find.return_value = [mock_dev]
-        devices = find_rtl_sdr_devices()
-        assert len(devices) == 0
+    def test_ignores_non_rtlsdr(self, fake_usb):
+        fake_usb.plug('1-1', 2, vid_pid='05e3:0608')
+        assert find_rtl_sdr_devices() == []
+
+    def test_no_sysfs(self, fake_usb):
+        fake_usb.sysfs.rmdir()
+        assert find_rtl_sdr_devices() == []
+
+    def test_device_vanishing_mid_scan_is_skipped(self, fake_usb):
+        fake_usb.plug('1-1.4', 31)
+        (fake_usb.real / '1-1.4' / 'idProduct').unlink()
+        assert find_rtl_sdr_devices() == []
+
+    def test_sees_new_address_after_reenumeration(self, fake_usb):
+        """The 2026-12-17 stall: pyusb kept reporting 31 after the move to 35."""
+        fake_usb.plug('1-1.4', 31)
+        assert get_device_by_index(0).address == 31
+        fake_usb.unplug('1-1.4')
+        assert get_device_by_index(0) is None
+        fake_usb.plug('1-1.4', 35)
+        assert get_device_by_index(0).address == 35
+
+    def test_order_matches_libusb(self, fake_usb):
+        """libusb prepends devices while walking them in path order."""
+        for name, address in (('1-1.2', 8), ('1-1.10', 9), ('1-1.4', 5)):
+            fake_usb.plug(name, address)
+        assert [d.name for d in find_rtl_sdr_devices()] == ['1-1.4', '1-1.2', '1-1.10']
 
 
 class TestGetDeviceByIndex:
-    @patch('helpers.usb_utils.usb.core.find')
-    def test_get_first_device(self, mock_find):
-        mock_dev = MagicMock()
-        mock_dev.idVendor = 0x0bda
-        mock_dev.idProduct = 0x2838
-        mock_find.return_value = [mock_dev]
-        device = get_device_by_index(0)
-        assert device is mock_dev
+    def test_get_first_device(self, fake_usb):
+        fake_usb.plug('1-1.4', 31)
+        assert get_device_by_index(0).name == '1-1.4'
 
-    @patch('helpers.usb_utils.usb.core.find')
-    def test_index_out_of_range(self, mock_find):
-        mock_dev = MagicMock()
-        mock_dev.idVendor = 0x0bda
-        mock_dev.idProduct = 0x2838
-        mock_find.return_value = [mock_dev]
-        device = get_device_by_index(5)
-        assert device is None
+    def test_index_out_of_range(self, fake_usb):
+        fake_usb.plug('1-1.4', 31)
+        assert get_device_by_index(5) is None
 
-    @patch('helpers.usb_utils.usb.core.find')
-    def test_no_devices(self, mock_find):
-        mock_find.return_value = []
-        device = get_device_by_index(0)
-        assert device is None
+    def test_no_devices(self, fake_usb):
+        assert get_device_by_index(0) is None
 
 
 class TestTickleRtlTcp:
@@ -117,12 +162,6 @@ class TestWaitForDevice:
         with patch('helpers.usb_utils.find_rtl_sdr_devices', return_value=[MagicMock()]):
             assert await wait_for_device(1, timeout=0.05, interval=0.01) is False
 
-    async def test_scan_errors_treated_as_absent(self):
-        from helpers.usb_utils import wait_for_device
-        results = [Exception('usb backend gone'), [MagicMock()]]
-        with patch('helpers.usb_utils.find_rtl_sdr_devices', side_effect=results):
-            assert await wait_for_device(0, timeout=5.0, interval=0.01) is True
-
     async def test_stop_event_aborts_wait(self):
         import asyncio
         from helpers.usb_utils import wait_for_device
@@ -133,92 +172,73 @@ class TestWaitForDevice:
 
 
 class TestDescribeDeviceNode:
-    """describe_device_node against a fake /dev and /sys built in tmp_path."""
+    def test_healthy_node(self, fake_usb):
+        fake_usb.plug('1-1.4', 35)
+        with patch.object(uu.os, 'major', return_value=189), \
+             patch.object(uu.os, 'minor', return_value=34):
+            msg = uu.describe_device_node(0)
+        assert 'bus 1 address 35 (sysfs 1-1.4, iface0 driver none)' in msg
+        assert '/001/035 exists (rw), char 189:34 ok, open(O_RDWR) ok' in msg
+        assert msg.endswith('/001: 035')
 
-    def _dev(self, bus=1, address=7, ports=(2,)):
-        dev = MagicMock()
-        dev.bus, dev.address, dev.port_numbers = bus, address, ports
-        return dev
+    def test_node_missing_after_reenumeration(self, fake_usb):
+        fake_usb.plug('1-1.4', 31)
+        fake_usb.plug('1-1.4', 35, node=False)
+        msg = uu.describe_device_node(0)
+        assert 'bus 1 address 35' in msg
+        assert '/001/035 MISSING' in msg
+        assert msg.endswith('/001: 031')
 
-    def _run(self, tmp_path, dev, node_rdev=None, open_error=None, node_exists=True,
-             devnum='7', driver=None):
-        import errno as errno_mod
-        import stat as stat_mod
-        import helpers.usb_utils as uu
-        real_exists, real_listdir, real_open = os.path.exists, os.listdir, open
+    def test_open_failure_reports_errno(self, fake_usb):
+        fake_usb.plug('1-1.4', 35)
+        with patch.object(uu.os, 'open', side_effect=OSError(errno.EPERM, 'not permitted')):
+            assert 'open(O_RDWR) FAILED EPERM' in uu.describe_device_node(0)
 
-        node = f'/dev/bus/usb/{dev.bus:03d}/{dev.address:03d}'
-        sysdir = tmp_path / 'sys'
-        sysdir.mkdir()
-        (sysdir / 'devnum').write_text(devnum + '\n')
+    def test_device_number_mismatch(self, fake_usb):
+        fake_usb.plug('1-1.4', 35)  # the node is really /dev/null
+        assert 'MISMATCH (expected 189:34)' in uu.describe_device_node(0)
 
-        def fake_exists(path):
-            return node_exists if path == node else real_exists(path)
+    def test_reports_interface_driver(self, fake_usb):
+        fake_usb.plug('1-1.4', 35)
+        iface = fake_usb.sysfs / '1-1.4:1.0'
+        iface.mkdir()
+        (iface / 'driver').symlink_to('../drivers/dvb_usb_rtl28xxu')
+        assert 'iface0 driver dvb_usb_rtl28xxu' in uu.describe_device_node(0)
 
-        def fake_stat(path):
-            st = MagicMock()
-            st.st_mode = stat_mod.S_IFCHR | 0o664
-            st.st_rdev = node_rdev if node_rdev is not None else os.makedev(189, (dev.bus - 1) * 128 + dev.address - 1)
-            return st
+    def test_no_device(self, fake_usb):
+        assert uu.describe_device_node(0) == 'no RTL-SDR device at index 0'
 
-        def fake_os_open(path, flags):
-            if open_error:
-                raise OSError(open_error, os.strerror(open_error))
-            return 99
 
-        def fake_builtin_open(path, *a, **kw):
-            if str(path).startswith('/sys/bus/usb/devices/'):
-                return real_open(sysdir / 'devnum', *a, **kw)
-            return real_open(path, *a, **kw)
+class TestIsDeviceNodeMissing:
+    def test_node_present(self, fake_usb):
+        fake_usb.plug('1-1.4', 31)
+        assert uu.is_device_node_missing(0) is False
 
-        def fake_readlink(path):
-            if driver is None:
-                raise OSError(errno_mod.ENOENT, 'no driver')
-            return f'../../../bus/usb/drivers/{driver}'
+    def test_node_missing_after_reenumeration(self, fake_usb):
+        fake_usb.plug('1-1.4', 31)
+        fake_usb.plug('1-1.4', 35, node=False)
+        assert uu.is_device_node_missing(0) is True
 
-        with patch.object(uu, 'get_device_by_index', return_value=dev), \
-             patch.object(uu.os.path, 'exists', side_effect=fake_exists), \
-             patch.object(uu.os, 'access', return_value=True), \
-             patch.object(uu.os, 'stat', side_effect=fake_stat), \
-             patch.object(uu.os, 'open', side_effect=fake_os_open), \
-             patch.object(uu.os, 'close'), \
-             patch.object(uu.os, 'readlink', side_effect=fake_readlink), \
-             patch.object(uu.os, 'listdir', return_value=['001', '007']), \
-             patch('builtins.open', side_effect=fake_builtin_open):
-            return uu.describe_device_node(0)
+    def test_device_off_the_bus(self, fake_usb):
+        assert uu.is_device_node_missing(0) is False
 
-    def test_healthy_node(self, tmp_path):
-        msg = self._run(tmp_path, self._dev())
-        assert 'bus 1 address 7 (sysfs 1-2, devnum 7, iface0 driver none)' in msg
-        assert '/dev/bus/usb/001/007 exists (rw)' in msg
-        assert 'char 189:6 ok' in msg
-        assert 'open(O_RDWR) ok' in msg
-        assert 'nodes in /dev/bus/usb/001: 001, 007' in msg
 
-    def test_missing_node(self, tmp_path):
-        msg = self._run(tmp_path, self._dev(), node_exists=False)
-        assert '/dev/bus/usb/001/007 MISSING' in msg
-        assert 'open(' not in msg
+class TestResetUsbDevice:
+    def test_resets_current_node(self, fake_usb):
+        fake_usb.plug('1-1.4', 31)
+        fake_usb.plug('1-1.4', 35)
+        with patch.object(uu.os, 'open', return_value=99) as op, \
+             patch.object(uu.os, 'close') as close, \
+             patch.object(uu.fcntl, 'ioctl') as ioctl:
+            assert uu.reset_usb_device(0) is True
+        assert op.call_args.args[0].endswith('/001/035')
+        ioctl.assert_called_once_with(99, uu._USBDEVFS_RESET, 0)
+        close.assert_called_once_with(99)
 
-    def test_open_failure_reports_errno(self, tmp_path):
-        import errno as errno_mod
-        msg = self._run(tmp_path, self._dev(), open_error=errno_mod.EPERM)
-        assert 'open(O_RDWR) FAILED EPERM' in msg
+    def test_missing_node_fails_without_creating_it(self, fake_usb):
+        fake_usb.plug('1-1.4', 35, node=False)
+        assert uu.reset_usb_device(0) is False
+        assert not (fake_usb.dev / '001' / '035').exists()
 
-    def test_device_number_mismatch(self, tmp_path):
-        msg = self._run(tmp_path, self._dev(address=105), node_rdev=os.makedev(189, 103), devnum='105')
-        assert 'char 189:103 MISMATCH (expected 189:104)' in msg
-
-    def test_reports_interface_driver(self, tmp_path):
-        msg = self._run(tmp_path, self._dev(), driver='dvb_usb_rtl28xxu')
-        assert 'iface0 driver dvb_usb_rtl28xxu' in msg
-
-    def test_no_device(self):
-        from helpers.usb_utils import describe_device_node
-        with patch('helpers.usb_utils.get_device_by_index', return_value=None):
-            assert 'no RTL-SDR device at index 0' == describe_device_node(0)
-
-    def test_scan_error(self):
-        from helpers.usb_utils import describe_device_node
-        with patch('helpers.usb_utils.get_device_by_index', side_effect=Exception('no backend')):
-            assert 'USB scan failed' in describe_device_node(0)
+    def test_no_device(self, fake_usb):
+        assert uu.reset_usb_device(0) is False

@@ -31,12 +31,20 @@ _QUICK_DEATH_LIMIT = 2
 # Attempts at the full rtl_tcp -> tickle -> rtlamr start sequence.
 _MAX_START_ATTEMPTS = 3
 
-# rtl_tcp prints this when it can see the dongle but cannot open it (e.g.
-# 'usb_open error -4' after the dongle re-enumerated with a new USB address
-# whose /dev node the container doesn't have). Retrying in-process has never
-# fixed this; a container restart has, so give up quickly and exit non-zero.
+# rtl_tcp prints this when it can see the dongle but cannot open it, e.g.
+# 'usb_open error -4' when the dongle re-enumerated to a new USB address whose
+# /dev node this container doesn't have (`docker --device` copies the nodes
+# once, at container start). A restart fixes that, so give up quickly and exit
+# non-zero.
 _RTLTCP_OPEN_FAILURE_MARKER = 'Failed to open rtlsdr device'
 _OPEN_FAILURE_LIMIT = 2
+
+# rtl_tcp prints this when the dongle is off the USB bus. It re-enumerates
+# within seconds, so poll for it instead of using rtl_tcp's retry backoff. The
+# limit only matters if rtl_tcp keeps missing a device that sysfs lists.
+_RTLTCP_NO_DEVICE_MARKER = 'No supported devices found'
+_NO_DEVICE_LIMIT = 30
+_NO_DEVICE_INTERVAL = 1.0
 
 
 class MeterReader:
@@ -252,6 +260,72 @@ class MeterReader:
         )
         return False
 
+    async def _start_rtltcp(self) -> bool:
+        """
+        Wait for the SDR to be on the USB bus, then start the local rtl_tcp.
+
+        After a USB error the dongle can drop off the bus and come back at new
+        addresses several times:
+        - off the bus: go back to polling for it;
+        - present but not openable: retry, up to _OPEN_FAILURE_LIMIT failures;
+        - present but its device node is missing from this container: give up
+          at once, since only a container restart can add the node.
+        Returns False if unrecoverable without a restart.
+        """
+        device_id = self.config['general']['device_id']
+        open_failures = 0
+        no_device_count = 0
+        device_gone = False
+        node_missing = False
+
+        def give_up(output: list[str]) -> bool:
+            nonlocal open_failures, device_gone, node_missing
+            if any(_RTLTCP_NO_DEVICE_MARKER in line for line in output):
+                device_gone = self.wait_for_device is not None
+                return device_gone
+            if not any(_RTLTCP_OPEN_FAILURE_MARKER in line for line in output):
+                return False
+            open_failures += 1
+            logger.warning(
+                'rtl_tcp could not open the SDR (%d/%d): %s',
+                open_failures, _OPEN_FAILURE_LIMIT,
+                usbutil.describe_device_node(device_id),
+            )
+            node_missing = usbutil.is_device_node_missing(device_id)
+            return node_missing or open_failures >= _OPEN_FAILURE_LIMIT
+
+        while True:
+            if self.wait_for_device is not None and not await self.wait_for_device():
+                logger.error('RTL-SDR device is not present on the USB bus')
+                return False
+
+            device_gone = False
+            if await self.rtltcp.start_with_retry(give_up=give_up):
+                return True
+
+            if device_gone and no_device_count < _NO_DEVICE_LIMIT:
+                no_device_count += 1
+                await asyncio.sleep(_NO_DEVICE_INTERVAL)
+                if self.shutdown_event.is_set():
+                    return False
+                continue
+            break
+
+        if node_missing:
+            logger.error(
+                'The SDR has a new USB address but this container has no device node for it '
+                '— exiting so a container restart picks it up. To recover without a restart, '
+                'mount /dev/bus/usb as a volume (see the README)',
+            )
+        elif open_failures >= _OPEN_FAILURE_LIMIT:
+            logger.error(
+                'rtl_tcp cannot open the SDR — exiting so the container '
+                'restarts with fresh USB device nodes',
+            )
+        else:
+            logger.error('rtl_tcp failed to start')
+        return False
+
     async def start_processes(self) -> bool:
         """
         Start rtl_tcp (if local) and rtlamr from a stopped state. Used at
@@ -268,34 +342,8 @@ class MeterReader:
         for attempt in range(1, _MAX_START_ATTEMPTS + 1):
             if not self.is_remote:
                 self._rtltcp_stalled = False
-                if not self.rtltcp.is_alive:
-                    if self.wait_for_device is not None and not await self.wait_for_device():
-                        logger.error('RTL-SDR device is not present on the USB bus')
-                        return False
-                    open_failures = 0
-
-                    def give_up(output: list[str]) -> bool:
-                        nonlocal open_failures
-                        if not any(_RTLTCP_OPEN_FAILURE_MARKER in line for line in output):
-                            open_failures = 0
-                            return False
-                        open_failures += 1
-                        logger.warning(
-                            'rtl_tcp could not open the SDR (%d/%d): %s',
-                            open_failures, _OPEN_FAILURE_LIMIT,
-                            usbutil.describe_device_node(self.config['general']['device_id']),
-                        )
-                        return open_failures >= _OPEN_FAILURE_LIMIT
-
-                    if not await self.rtltcp.start_with_retry(give_up=give_up):
-                        if open_failures >= _OPEN_FAILURE_LIMIT:
-                            logger.error(
-                                'rtl_tcp cannot open the SDR — exiting so the container '
-                                'restarts with fresh USB device nodes',
-                            )
-                        else:
-                            logger.error('rtl_tcp failed to start')
-                        return False
+                if not self.rtltcp.is_alive and not await self._start_rtltcp():
+                    return False
 
             logger.debug('Tickling rtl_tcp at %s', self.rtltcp_host)
             await usbutil.tickle_rtl_tcp(self.rtltcp_host)

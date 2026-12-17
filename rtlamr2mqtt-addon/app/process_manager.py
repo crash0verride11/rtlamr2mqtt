@@ -257,7 +257,7 @@ class ManagedProcess:
 
         for attempt in range(self.max_retries):
             if give_up is not None and give_up(self.last_output):
-                logger.error('%s: giving up on retries', self.name)
+                logger.warning('%s: not retrying', self.name)
                 return False
             delay = self.backoff[min(attempt, len(self.backoff) - 1)]
             logger.warning(
