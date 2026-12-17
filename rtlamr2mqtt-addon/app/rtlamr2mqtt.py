@@ -122,6 +122,9 @@ async def main():
             sys.exit(1)
         devices = usbutil.find_rtl_sdr_devices()
         logger.info('Found %d RTL-SDR device(s), using index %d', len(devices), device_index)
+        # Logged on every start so the USB address/node state of a fresh
+        # container can be compared with a failed in-process reopen.
+        logger.info('RTL-SDR device: %s', usbutil.describe_device_node(device_index))
 
     # Build commands
     rtltcp_cmd = None
@@ -154,6 +157,9 @@ async def main():
         # rtl_tcp's stdout is never read via read_line(); without draining,
         # the pipe fills (~80 reconnects' worth of output) and rtl_tcp blocks.
         drain_output=True,
+        # libusb error-level logging (quiet unless something fails): shows the
+        # real errno behind rtl_tcp's bare 'usb_open error -4'.
+        env={'LIBUSB_DEBUG': '1'},
     )
 
     rtlamr_proc = ManagedProcess(

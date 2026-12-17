@@ -133,28 +133,85 @@ class TestWaitForDevice:
 
 
 class TestDescribeDeviceNode:
-    def _dev(self, bus=1, address=7):
+    """describe_device_node against a fake /dev and /sys built in tmp_path."""
+
+    def _dev(self, bus=1, address=7, ports=(2,)):
         dev = MagicMock()
-        dev.bus, dev.address = bus, address
+        dev.bus, dev.address, dev.port_numbers = bus, address, ports
         return dev
 
-    def test_missing_node(self):
-        from helpers.usb_utils import describe_device_node
-        with patch('helpers.usb_utils.get_device_by_index', return_value=self._dev()), \
-             patch('helpers.usb_utils.os.path.exists', return_value=False), \
-             patch('helpers.usb_utils.os.listdir', return_value=['001', '005']):
-            msg = describe_device_node(0)
-        assert '/dev/bus/usb/001/007 MISSING' in msg
-        assert 'nodes in /dev/bus/usb/001: 001, 005' in msg
+    def _run(self, tmp_path, dev, node_rdev=None, open_error=None, node_exists=True,
+             devnum='7', driver=None):
+        import errno as errno_mod
+        import stat as stat_mod
+        import helpers.usb_utils as uu
+        real_exists, real_listdir, real_open = os.path.exists, os.listdir, open
 
-    def test_existing_node(self):
-        from helpers.usb_utils import describe_device_node
-        with patch('helpers.usb_utils.get_device_by_index', return_value=self._dev()), \
-             patch('helpers.usb_utils.os.path.exists', return_value=True), \
-             patch('helpers.usb_utils.os.access', return_value=True), \
-             patch('helpers.usb_utils.os.listdir', return_value=['001', '007']):
-            msg = describe_device_node(0)
+        node = f'/dev/bus/usb/{dev.bus:03d}/{dev.address:03d}'
+        sysdir = tmp_path / 'sys'
+        sysdir.mkdir()
+        (sysdir / 'devnum').write_text(devnum + '\n')
+
+        def fake_exists(path):
+            return node_exists if path == node else real_exists(path)
+
+        def fake_stat(path):
+            st = MagicMock()
+            st.st_mode = stat_mod.S_IFCHR | 0o664
+            st.st_rdev = node_rdev if node_rdev is not None else os.makedev(189, (dev.bus - 1) * 128 + dev.address - 1)
+            return st
+
+        def fake_os_open(path, flags):
+            if open_error:
+                raise OSError(open_error, os.strerror(open_error))
+            return 99
+
+        def fake_builtin_open(path, *a, **kw):
+            if str(path).startswith('/sys/bus/usb/devices/'):
+                return real_open(sysdir / 'devnum', *a, **kw)
+            return real_open(path, *a, **kw)
+
+        def fake_readlink(path):
+            if driver is None:
+                raise OSError(errno_mod.ENOENT, 'no driver')
+            return f'../../../bus/usb/drivers/{driver}'
+
+        with patch.object(uu, 'get_device_by_index', return_value=dev), \
+             patch.object(uu.os.path, 'exists', side_effect=fake_exists), \
+             patch.object(uu.os, 'access', return_value=True), \
+             patch.object(uu.os, 'stat', side_effect=fake_stat), \
+             patch.object(uu.os, 'open', side_effect=fake_os_open), \
+             patch.object(uu.os, 'close'), \
+             patch.object(uu.os, 'readlink', side_effect=fake_readlink), \
+             patch.object(uu.os, 'listdir', return_value=['001', '007']), \
+             patch('builtins.open', side_effect=fake_builtin_open):
+            return uu.describe_device_node(0)
+
+    def test_healthy_node(self, tmp_path):
+        msg = self._run(tmp_path, self._dev())
+        assert 'bus 1 address 7 (sysfs 1-2, devnum 7, iface0 driver none)' in msg
         assert '/dev/bus/usb/001/007 exists (rw)' in msg
+        assert 'char 189:6 ok' in msg
+        assert 'open(O_RDWR) ok' in msg
+        assert 'nodes in /dev/bus/usb/001: 001, 007' in msg
+
+    def test_missing_node(self, tmp_path):
+        msg = self._run(tmp_path, self._dev(), node_exists=False)
+        assert '/dev/bus/usb/001/007 MISSING' in msg
+        assert 'open(' not in msg
+
+    def test_open_failure_reports_errno(self, tmp_path):
+        import errno as errno_mod
+        msg = self._run(tmp_path, self._dev(), open_error=errno_mod.EPERM)
+        assert 'open(O_RDWR) FAILED EPERM' in msg
+
+    def test_device_number_mismatch(self, tmp_path):
+        msg = self._run(tmp_path, self._dev(address=105), node_rdev=os.makedev(189, 103), devnum='105')
+        assert 'char 189:103 MISMATCH (expected 189:104)' in msg
+
+    def test_reports_interface_driver(self, tmp_path):
+        msg = self._run(tmp_path, self._dev(), driver='dvb_usb_rtl28xxu')
+        assert 'iface0 driver dvb_usb_rtl28xxu' in msg
 
     def test_no_device(self):
         from helpers.usb_utils import describe_device_node

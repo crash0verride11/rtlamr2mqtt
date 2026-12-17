@@ -37,6 +37,7 @@ class ManagedProcess:
         on_retry: Callable | None = None,
         drain_output: bool = False,
         on_output: Callable[[str], None] | None = None,
+        env: dict[str, str] | None = None,
     ):
         self.name = name
         self.command = command
@@ -53,6 +54,8 @@ class ManagedProcess:
         # on a drained process.
         self.drain_output = drain_output
         self.on_output = on_output
+        # Extra environment variables for the child (merged over os.environ).
+        self.env = env
         self._process: asyncio.subprocess.Process | None = None
         self._drain_task: asyncio.Task | None = None
         # Output lines seen during the most recent start() attempt.
@@ -84,6 +87,7 @@ class ManagedProcess:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
                 start_new_session=True,
+                env={**os.environ, **self.env} if self.env else None,
             )
         except Exception as e:
             logger.error('Failed to launch %s: %s', self.name, e)

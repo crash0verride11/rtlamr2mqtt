@@ -294,3 +294,18 @@ class TestManagedProcessGiveUp:
         assert await proc.start() is True
         assert proc.last_output[-1] == 'listening...'
         await proc.stop()
+
+
+class TestManagedProcessEnv:
+    async def test_env_passed_to_child(self, tmp_path):
+        script = tmp_path / 'env.sh'
+        script.write_text('#!/bin/bash\necho "LIBUSB_DEBUG=$LIBUSB_DEBUG PATH_SET=${PATH:+yes}"\necho READY\nsleep 5\n')
+        script.chmod(0o755)
+        proc = ManagedProcess(
+            name='env', command=[str(script)], ready_pattern='READY',
+            ready_timeout=5.0, env={'LIBUSB_DEBUG': '1'},
+        )
+        assert await proc.start() is True
+        # inherited environment (PATH) is kept alongside the extra variable
+        assert proc.last_output[0] == 'LIBUSB_DEBUG=1 PATH_SET=yes'
+        await proc.stop()

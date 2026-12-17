@@ -3,10 +3,12 @@ Helper functions for USB handling
 """
 
 import asyncio
+import errno
 import fcntl
 import os
 import re
 import socket
+import stat
 import logging
 import time
 from random import randrange
@@ -115,16 +117,76 @@ async def wait_for_device(device_index, timeout=300.0, interval=1.0, stop_event=
             await asyncio.sleep(interval)
 
 
+# Major device number of Linux usbfs nodes (/dev/bus/usb/BBB/DDD).
+_USB_DEVICE_MAJOR = 189
+
+
+def _probe_node(node, bus, address):
+    """Stat and actually open a usbfs node; return a short status string."""
+    if not os.path.exists(node):
+        return f'{node} MISSING'
+    parts = [f'{node} exists ({"rw" if os.access(node, os.R_OK | os.W_OK) else "NOT rw"})']
+
+    # The node must be a char device whose number matches this bus/address;
+    # a node copied into the container earlier could point at another device.
+    try:
+        st = os.stat(node)
+        expected = (_USB_DEVICE_MAJOR, (bus - 1) * 128 + (address - 1))
+        actual = (os.major(st.st_rdev), os.minor(st.st_rdev))
+        if not stat.S_ISCHR(st.st_mode):
+            parts.append('NOT a char device')
+        elif actual == expected:
+            parts.append(f'char {actual[0]}:{actual[1]} ok')
+        else:
+            parts.append(f'char {actual[0]}:{actual[1]} MISMATCH (expected {expected[0]}:{expected[1]})')
+    except OSError as e:
+        parts.append(f'stat failed ({errno.errorcode.get(e.errno, e.errno)})')
+
+    # A real open exercises what os.access can't: the cgroup device
+    # controller and the kernel's usbfs state for the device. libusb's
+    # usb_open does the same O_RDWR open.
+    try:
+        fd = os.open(node, os.O_RDWR | os.O_CLOEXEC)
+        os.close(fd)
+        parts.append('open(O_RDWR) ok')
+    except OSError as e:
+        parts.append(f'open(O_RDWR) FAILED {errno.errorcode.get(e.errno, e.errno)} ({e.strerror})')
+    return ', '.join(parts)
+
+
+def _sysfs_summary(device):
+    """Sysfs name, devnum and interface-0 driver for a pyusb device."""
+    try:
+        ports = device.port_numbers
+    except Exception:
+        ports = None
+    if not ports:
+        return 'sysfs ?'
+    name = f'{device.bus}-{".".join(str(p) for p in ports)}'
+    base = f'/sys/bus/usb/devices/{name}'
+    parts = [f'sysfs {name}']
+    try:
+        with open(f'{base}/devnum', encoding='ascii') as f:
+            parts.append(f'devnum {f.read().strip()}')
+    except OSError:
+        parts.append('devnum ?')
+    try:
+        driver = os.path.basename(os.readlink(f'{base}:1.0/driver'))
+    except OSError:
+        driver = 'none'
+    parts.append(f'iface0 driver {driver}')
+    return ', '.join(parts)
+
+
 def describe_device_node(device_index):
     """
-    Describe the usbfs device node for the RTL-SDR at device_index, for
-    diagnosing usb_open failures inside a container.
+    Describe the RTL-SDR at device_index and its usbfs node, for diagnosing
+    rtl_tcp `usb_open error` failures inside a container.
 
     libusb finds devices through sysfs but opens them through
-    /dev/bus/usb/<bus>/<address>. With `docker run --device /dev/bus/usb`,
-    the container's /dev only gets the nodes (and cgroup permission for them)
-    that existed when the container started, so a dongle that re-enumerates
-    with a new address is visible but cannot be opened.
+    /dev/bus/usb/<bus>/<address>. Reports the sysfs view (name, devnum,
+    interface driver), whether the node exists, whether its char device
+    number matches the bus/address, and the result of really opening it.
     """
     try:
         device = get_device_by_index(device_index)
@@ -135,16 +197,15 @@ def describe_device_node(device_index):
 
     bus_dir = f'/dev/bus/usb/{device.bus:03d}'
     node = f'{bus_dir}/{device.address:03d}'
-    if os.path.exists(node):
-        access = 'rw' if os.access(node, os.R_OK | os.W_OK) else 'NOT rw'
-        status = f'exists ({access})'
-    else:
-        status = 'MISSING'
+    status = _probe_node(node, device.bus, device.address)
     try:
         present = ', '.join(sorted(os.listdir(bus_dir))) or 'none'
     except OSError as e:
         present = f'unreadable ({e.strerror})'
-    return f'bus {device.bus} address {device.address}: {node} {status}; nodes in {bus_dir}: {present}'
+    return (
+        f'bus {device.bus} address {device.address} ({_sysfs_summary(device)}): '
+        f'{status}; nodes in {bus_dir}: {present}'
+    )
 
 
 def reset_usb_device(device_index):
