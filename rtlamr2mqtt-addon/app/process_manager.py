@@ -37,6 +37,7 @@ class ManagedProcess:
         on_retry: Callable | None = None,
         drain_output: bool = False,
         on_output: Callable[[str], None] | None = None,
+        quiet_output: Callable[[str], bool] | None = None,
         env: dict[str, str] | None = None,
     ):
         self.name = name
@@ -54,6 +55,9 @@ class ManagedProcess:
         # on a drained process.
         self.drain_output = drain_output
         self.on_output = on_output
+        # Drained lines for which quiet_output returns True still go to
+        # on_output but aren't logged, for chatty output the callback summarises.
+        self.quiet_output = quiet_output
         # Extra environment variables for the child (merged over os.environ).
         self.env = env
         self._process: asyncio.subprocess.Process | None = None
@@ -171,12 +175,22 @@ class ManagedProcess:
             line = line_bytes.decode('utf-8', errors='replace').strip()
             if not line:
                 continue
-            logger.debug('%s: %s', self.name, line)
+            if not self._is_quiet(line):
+                logger.debug('%s: %s', self.name, line)
             if self.on_output:
                 try:
                     self.on_output(line)
                 except Exception as e:
                     logger.warning('on_output callback for %s failed: %s', self.name, e)
+
+    def _is_quiet(self, line: str) -> bool:
+        if self.quiet_output is None:
+            return False
+        try:
+            return bool(self.quiet_output(line))
+        except Exception as e:
+            logger.warning('quiet_output callback for %s failed: %s', self.name, e)
+            return False
 
     async def _cancel_drain(self):
         task, self._drain_task = self._drain_task, None

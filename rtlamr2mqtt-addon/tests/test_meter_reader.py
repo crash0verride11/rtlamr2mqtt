@@ -326,6 +326,13 @@ class TestMeterReaderStallRecovery:
         reset.assert_called_once_with(0)
         assert reader._rtltcp_stalled is False
 
+    async def test_registers_quiet_filter_for_queue_lines(self, reader, mock_rtltcp):
+        from meter_reader import is_rtltcp_queue_line
+        assert mock_rtltcp.quiet_output is is_rtltcp_queue_line
+        assert is_rtltcp_queue_line('ll+, now 17')
+        assert is_rtltcp_queue_line('ll-, now 0')
+        assert not is_rtltcp_queue_line('worker cond timeout')
+
     async def test_unrelated_rtltcp_output_ignored(self, reader):
         reader._on_rtltcp_output('client accepted! localhost 40000')
         assert reader._rtltcp_stalled is False
@@ -645,3 +652,43 @@ class TestRtltcpOpenFailure:
             assert await reader.start_processes() is False
 
         assert mock_rtltcp.start_with_retry.await_count == 1
+
+
+class TestRtltcpSendQueue:
+    """rtl_tcp's 'll+, now N' lines: warn on a long backlog, summarise otherwise."""
+
+    def _feed(self, reader, *lengths):
+        for n in lengths:
+            reader._on_rtltcp_output(f'll{"+" if n else "-"}, now {n}')
+
+    async def test_short_backlogs_are_silent(self, reader, caplog):
+        caplog.set_level('DEBUG', logger='rtlamr2mqtt')
+        self._feed(reader, *range(1, 18), 0, *range(1, 10), 0)
+        assert caplog.text == ''
+
+    async def test_long_backlog_warns_once_and_reports_catch_up(self, reader, caplog):
+        caplog.set_level('INFO', logger='rtlamr2mqtt')
+        reader._on_rtltcp_output('set sample rate 2359296')
+        self._feed(reader, *range(1, 151), 120, 0)
+        warnings = [r for r in caplog.records if r.levelname == 'WARNING']
+        assert len(warnings) == 1
+        assert '100 sample buffers (5.6s)' in warnings[0].getMessage()
+        assert 'caught up with rtl_tcp (backlog peaked at 150 buffers, 8.3s' in caplog.text
+
+    async def test_new_client_resets_backlog_state(self, reader, caplog):
+        caplog.set_level('INFO', logger='rtlamr2mqtt')
+        self._feed(reader, 100)
+        reader._on_rtltcp_output('client accepted! localhost 55462')
+        self._feed(reader, 1, 0)
+        assert 'caught up' not in caplog.text
+        self._feed(reader, 100)
+        assert sum(r.levelname == 'WARNING' for r in caplog.records) == 2
+
+    async def test_periodic_debug_summary_of_peak(self, reader, caplog):
+        caplog.set_level('DEBUG', logger='rtlamr2mqtt')
+        reader._on_rtltcp_output('set sample rate 2359296')
+        self._feed(reader, 17, 0)
+        reader._queue_summary_at -= 601
+        self._feed(reader, 3)
+        assert 'send queue peaked at 17 buffers (0.9s of samples) in the last 10 min' in caplog.text
+        assert reader._queue_peak == 3

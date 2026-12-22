@@ -5,6 +5,7 @@ Handles sleep/wake cycle and process restart on failure.
 
 import asyncio
 import logging
+import re
 import time
 from typing import Awaitable, Callable
 
@@ -46,6 +47,25 @@ _RTLTCP_NO_DEVICE_MARKER = 'No supported devices found'
 _NO_DEVICE_LIMIT = 30
 _NO_DEVICE_INTERVAL = 1.0
 
+# rtl_tcp prints 'll+, now N' / 'll-, now N' every time its queue of sample
+# buffers waiting to be sent to the client (rtlamr) changes length. When rtlamr
+# can't keep up (e.g. the host is busy) that is many lines a second, so they
+# aren't logged one by one: warn when the backlog gets long and summarise the
+# peak at debug level instead. rtl_tcp drops the oldest buffers beyond its
+# limit (-n, default 500). Each buffer is librtlsdr's default 262144 bytes of
+# 8-bit I/Q, i.e. 131072 samples (about 55ms at rtlamr's 2359296 samples/s).
+_RTLTCP_QUEUE_RE = re.compile(r'^ll[+-], now (\d+)$')
+_RTLTCP_QUEUE_LIMIT = 500
+_RTLTCP_BUFFER_SAMPLES = 131072
+_QUEUE_WARN = 100
+_QUEUE_SUMMARY_INTERVAL = 600.0
+_RTLTCP_SAMPLE_RATE_RE = re.compile(r'^set sample rate (\d+)$')
+
+
+def is_rtltcp_queue_line(line: str) -> bool:
+    """True for rtl_tcp's per-change queue length lines ('ll+, now N')."""
+    return _RTLTCP_QUEUE_RE.match(line) is not None
+
 
 class MeterReader:
     """
@@ -84,14 +104,66 @@ class MeterReader:
         self._quick_deaths = 0
         self._rtlamr_started_at = time.monotonic()
         self._reading_since_start = False
+
+        # rtl_tcp send-queue tracking (see _RTLTCP_QUEUE_RE)
+        self._sample_rate = 2048000  # rtl_tcp's -s until rtlamr sets its own
+        self._queue_behind = False   # warned, waiting for the queue to drain
+        self._queue_behind_peak = 0
+        self._queue_peak = 0         # since the last debug summary
+        self._queue_summary_at = time.monotonic()
+
         if not is_remote:
             rtltcp.on_output = self._on_rtltcp_output
+            rtltcp.quiet_output = is_rtltcp_queue_line
 
     def _on_rtltcp_output(self, line: str):
-        """Watch drained rtl_tcp output for the sample-stream stall marker."""
+        """Watch drained rtl_tcp output for the stall marker and send queue."""
+        match = _RTLTCP_QUEUE_RE.match(line)
+        if match:
+            self._on_rtltcp_queue(int(match.group(1)))
+            return
+        match = _RTLTCP_SAMPLE_RATE_RE.match(line)
+        if match:
+            self._sample_rate = int(match.group(1)) or self._sample_rate
+        elif line.startswith('client accepted'):
+            # A new client starts with an empty queue.
+            self._queue_behind = False
         if _RTLTCP_STALL_MARKER in line and not self._rtltcp_stalled:
             logger.warning('rtl_tcp reports the SDR stopped streaming samples (%r)', line)
             self._rtltcp_stalled = True
+
+    def _queue_seconds(self, buffers: int) -> float:
+        return buffers * _RTLTCP_BUFFER_SAMPLES / self._sample_rate
+
+    def _on_rtltcp_queue(self, length: int):
+        """Warn when rtlamr falls well behind rtl_tcp; summarise the peak otherwise."""
+        self._queue_peak = max(self._queue_peak, length)
+        if self._queue_behind:
+            self._queue_behind_peak = max(self._queue_behind_peak, length)
+            if length == 0:
+                logger.info(
+                    'rtlamr caught up with rtl_tcp (backlog peaked at %d buffers, %.1fs of samples)',
+                    self._queue_behind_peak, self._queue_seconds(self._queue_behind_peak),
+                )
+                self._queue_behind = False
+        elif length >= _QUEUE_WARN:
+            logger.warning(
+                'rtlamr is falling behind: %d sample buffers (%.1fs) queued in rtl_tcp, '
+                'which drops samples beyond %d — is the host overloaded?',
+                length, self._queue_seconds(length), _RTLTCP_QUEUE_LIMIT,
+            )
+            self._queue_behind = True
+            self._queue_behind_peak = length
+
+        now = time.monotonic()
+        if now - self._queue_summary_at >= _QUEUE_SUMMARY_INTERVAL:
+            logger.debug(
+                'rtl_tcp send queue peaked at %d buffers (%.1fs of samples) in the last %.0f min',
+                self._queue_peak, self._queue_seconds(self._queue_peak),
+                (now - self._queue_summary_at) / 60,
+            )
+            self._queue_peak = length
+            self._queue_summary_at = now
 
     def _mark_rtlamr_started(self):
         self._rtlamr_started_at = time.monotonic()

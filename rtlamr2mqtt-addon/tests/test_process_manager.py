@@ -255,6 +255,27 @@ class TestManagedProcessDrain:
         assert seen == ['one', 'two']
         await proc.stop()
 
+    async def test_quiet_lines_reach_on_output_but_are_not_logged(self, tmp_path, caplog):
+        script = tmp_path / 'q.sh'
+        script.write_text('#!/bin/bash\necho READY\necho "ll+, now 1"\necho keep\nsleep 5\n')
+        script.chmod(0o755)
+        seen = []
+        proc = ManagedProcess(
+            name='q', command=[str(script)], ready_pattern='READY', ready_timeout=5.0,
+            drain_output=True, on_output=seen.append,
+            quiet_output=lambda line: line.startswith('ll'),
+        )
+        caplog.set_level('DEBUG', logger='rtlamr2mqtt')
+        assert await proc.start() is True
+        for _ in range(100):
+            if len(seen) == 2:
+                break
+            await asyncio.sleep(0.05)
+        await proc.stop()
+        assert seen == ['ll+, now 1', 'keep']
+        assert 'q: keep' in caplog.text
+        assert 'll+' not in caplog.text
+
     async def test_no_drain_by_default(self, mock_script_dir):
         proc = ManagedProcess(
             name='rtl_tcp',
